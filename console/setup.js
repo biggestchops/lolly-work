@@ -1,6 +1,5 @@
-import { createSetupWizard } from './setup-wizard.js';
-
 export async function setupView(main, helpers) {
+  const { createSetupWizard } = await import('./setup-wizard.js');
   const editor = await createSetupWizard(helpers);
   main.append(editor.element);
   return editor;

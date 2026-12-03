@@ -13,7 +13,6 @@ import { brandSourcesCard, catalogTokensAsset } from './brand-admin.js';
 import { brandRulesCard } from './brand-rules.js';
 import { brandEditLine, brandEditsCard } from './brand-edits.js';
 import { projectTransferCard } from './project-transfer.js';
-import { createToolPolicyEditor } from './tool-policy-editor.js';
 import { setupView, tokensView } from './setup.js';
 import { createChainEditor } from './chains.js';
 import { createProviderSetup } from './provider-setup.js';
@@ -277,8 +276,10 @@ const PAGE_SIZES = [25, 50, 100, 250];
 
 function dataTable(cols, rows, opts = {}) {
   const norm = cols.map((c) => (typeof c === 'string' ? { label: c } : c));
+  const lazy = typeof opts.renderRow === 'function';
   const original = rows.slice();
-  const origIx = new Map(original.map((tr, i) => [tr, i])); // stable tie-break
+  const origIx = new Map(original.map((row, i) => [row, i])); // stable tie-break
+  const rendered = lazy ? new Map() : null;
   const sortable = opts.sortable !== false;
   const hasFilter = opts.filter ?? original.length >= FILTER_AT;
   const hasPager = opts.paginate ?? original.length >= PAGE_AT;
@@ -292,14 +293,43 @@ function dataTable(cols, rows, opts = {}) {
   let page = 1;
   let pageSize = hasPager ? (opts.pageSize || PAGE_SIZES[0]) : Infinity;
 
+  const labelText = (c) => (typeof c.label === 'string' ? c.label : c.label?.textContent ?? '').trim();
+  const labelCells = (tr) => {
+    for (let i = 0; i < tr.children.length; i++) {
+      const l = labelText(norm[i] ?? {});
+      if (l) tr.children[i].dataset.label = l;
+    }
+    return tr;
+  };
+  const materialize = (row) => {
+    if (!lazy) return row;
+    let tr = rendered.get(row);
+    if (!tr) {
+      tr = labelCells(opts.renderRow(row));
+      rendered.set(row, tr);
+    }
+    return tr;
+  };
+  const rowSearchText = (row) => {
+    if (!lazy) return row.textContent.toLowerCase();
+    if (typeof opts.searchText === 'function') return opts.searchText(row);
+    if (typeof opts.sortValues === 'function') return opts.sortValues(row).join(' ').toLowerCase();
+    return materialize(row).textContent.toLowerCase();
+  };
+  const rowSortVal = (row, i) => {
+    if (!lazy) return cellSortVal(row, i);
+    if (typeof opts.sortValues === 'function') return String(opts.sortValues(row)[i] ?? '').trim();
+    return cellSortVal(materialize(row), i);
+  };
+
   // The rows that survive the search, in display order.
   function currentRows() {
-    let list = q ? original.filter((tr) => tr.textContent.toLowerCase().includes(q)) : original;
+    let list = q ? original.filter((row) => rowSearchText(row).includes(q)) : original;
     if (sDir !== 0) {
       const type = norm[sIdx]?.sort === 'date' ? 'date' : norm[sIdx]?.num ? 'number' : 'auto';
       list = list.slice().sort((ta, tb) => {
-        const a = cellSortVal(ta, sIdx);
-        const b = cellSortVal(tb, sIdx);
+        const a = rowSortVal(ta, sIdx);
+        const b = rowSortVal(tb, sIdx);
         const ea = isBlankCell(a);
         const eb = isBlankCell(b);
         // Blanks are terminal-last in BOTH directions — never multiplied by sDir.
@@ -330,7 +360,7 @@ function dataTable(cols, rows, opts = {}) {
     if (page > pages) page = pages;
     const start = Number.isFinite(pageSize) ? (page - 1) * pageSize : 0;
     const shown = Number.isFinite(pageSize) ? list.slice(start, start + pageSize) : list;
-    tbody.replaceChildren(...shown);
+    tbody.replaceChildren(...shown.map(materialize));
     if (!shown.length) tbody.append(el('tr', { class: 'tbl-empty-row' },
       el('td', { colspan: norm.length }, el('div', { class: 'tbl-empty', role: 'status' },
         el('strong', {}, q ? 'No matching rows' : 'No entries yet'),
@@ -361,12 +391,8 @@ function dataTable(cols, rows, opts = {}) {
   // is the "too wide to side-scroll" heuristic; narrower tables stay tables.
   // Node labels (e.g. People's server-sort buttons) contribute their text. The
   // sort arrow is drawn in CSS, so the label holds the column name alone.
-  const labelText = (c) => (typeof c.label === 'string' ? c.label : c.label?.textContent ?? '').trim();
-  for (const tr of original) {
-    for (let i = 0; i < tr.children.length; i++) {
-      const l = labelText(norm[i] ?? {});
-      if (l) tr.children[i].dataset.label = l;
-    }
+  if (!lazy) {
+    for (const tr of original) labelCells(tr);
   }
   const scroll = el('div', { class: `tbl-scroll${norm.length >= 4 ? ' tbl-cards' : ''}` },
     el('table', {}, el('thead', {}, el('tr', {}, ...heads)), tbody));
@@ -401,7 +427,19 @@ function dataTable(cols, rows, opts = {}) {
       const cellText = (n) => n.textContent.replace(/\s+/g, ' ').trim();
       const esc = (s) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
       const exportCols = norm.map((c, i) => ({ i, label: labelText(c) })).filter(c => c.label && !/^actions?$/i.test(c.label));
-      const lines = [exportCols.map(c => c.label), ...currentRows().map(tr => exportCols.map(c => cellText(tr.children[c.i])))]
+      const rowCells = (row) => {
+        if (lazy && typeof opts.csvValues === 'function') {
+          const vals = opts.csvValues(row);
+          return exportCols.map(c => String(vals[c.i] ?? '').replace(/\s+/g, ' ').trim());
+        }
+        if (lazy && typeof opts.sortValues === 'function') {
+          const vals = opts.sortValues(row);
+          return exportCols.map(c => String(vals[c.i] ?? '').replace(/\s+/g, ' ').trim());
+        }
+        const tr = materialize(row);
+        return exportCols.map(c => cellText(tr.children[c.i]));
+      };
+      const lines = [exportCols.map(c => c.label), ...currentRows().map(rowCells)]
         .map((cells) => cells.map(esc).join(',')).join('\r\n');
       // Leading BOM so Excel opens the UTF-8 file with accents intact.
       const url = URL.createObjectURL(new Blob(['\ufeff' + lines], { type: 'text/csv' }));
@@ -783,15 +821,39 @@ function pickLogoFromIndex(index, theme) {
   return fmtEntry.url.startsWith('/') ? fmtEntry.url : `/catalog/${fmtEntry.url}`;
 }
 
+// In-memory cache for the catalog asset index (shared by boot theming, design
+// system tokens, federated source tokens, and the catalog view).
+const ASSET_INDEX_TTL_MS = 60_000;
+let _assetIndexCache = null;
+let _assetIndexAt = 0;
+let _assetIndexInflight = null;
+function invalidateCatalogAssetIndex() {
+  _assetIndexCache = null;
+  _assetIndexAt = 0;
+}
+async function loadCatalogAssetIndex({ fresh = false } = {}) {
+  if (!fresh && _assetIndexCache && Date.now() - _assetIndexAt < ASSET_INDEX_TTL_MS) {
+    return _assetIndexCache;
+  }
+  if (!fresh && _assetIndexInflight) return _assetIndexInflight;
+  const req = fetch('/catalog/assets/index.json', { credentials: 'same-origin' }).then(async (res) => {
+    if (!res.ok) throw Object.assign(new Error(res.statusText || 'Failed to load catalog index'), { status: res.status });
+    const data = await res.json();
+    _assetIndexCache = data;
+    _assetIndexAt = Date.now();
+    return data;
+  }).finally(() => { if (_assetIndexInflight === req) _assetIndexInflight = null; });
+  _assetIndexInflight = req;
+  return req;
+}
+
 // Authenticated console theming: read the mounted pack's tokens from the served
 // (governed) catalog. On a gated instance this needs a session — which the
 // signed-in console has — so the whole console is branded.
-async function applyPackTheme() {
+async function applyPackTheme({ fresh = false } = {}) {
   let index;
   try {
-    const res = await fetch('/catalog/assets/index.json', { credentials: 'same-origin' });
-    if (!res.ok) return; // 401/404/no pack mounted — stay neutral
-    index = await res.json();
+    index = await loadCatalogAssetIndex({ fresh });
   } catch { return; }
   const asset = catalogTokensAsset(index);
   const fmtEntry = asset?.formats?.find((f) => f.format === 'json') ?? asset?.formats?.[0];
@@ -817,9 +879,7 @@ async function applyPackTheme() {
 async function loadBrandTokenMaps() {
   let index;
   try {
-    const res = await fetch('/catalog/assets/index.json', { credentials: 'same-origin' });
-    if (!res.ok) return null;
-    index = await res.json();
+    index = await loadCatalogAssetIndex();
   } catch { return null; }
   const asset = catalogTokensAsset(index);
   const fmtEntry = asset?.formats?.find((f) => f.format === 'json') ?? asset?.formats?.[0];
@@ -846,9 +906,7 @@ async function loadBrandTokenMaps() {
 async function loadSourceTokenSets() {
   let index;
   try {
-    const res = await fetch('/catalog/assets/index.json', { credentials: 'same-origin' });
-    if (!res.ok) return [];
-    index = await res.json();
+    index = await loadCatalogAssetIndex();
   } catch { return []; }
   const assets = (Array.isArray(index?.assets) ? index.assets : []).filter((a) => a?.type === 'tokens' && a?.provider);
   const out = [];
@@ -1216,10 +1274,9 @@ const updateDeps = () => ({ el, api, toast, announce, relTime, copy: copyButton 
 const releaseUpdates = () => (canAction('fleet.view') ? api('/api/v1/admin/updates').catch(() => null) : Promise.resolve(null));
 
 async function viewOverview(main) {
-  const [summary, fleet, links, stats, appr, auditHead, asks, agentUse, updates] = await Promise.all([
+  const [summary, fleet, stats, appr, auditHead, asks, agentUse, updates] = await Promise.all([
     api('/api/v1/telemetry/summary'),
     canView('fleet') ? api('/api/v1/fleet').catch(() => null) : null,
-    canView('links') ? api('/api/v1/links?all=1').catch(() => null) : null,
     api('/api/v1/stats/overview').catch(() => null),
     api('/api/v1/approvals').catch(() => null),
     canView('audit') ? api('/api/v1/audit?limit=1').catch(() => null) : null,
@@ -1230,7 +1287,8 @@ async function viewOverview(main) {
   const d14 = summary.days;
   const events14 = d14.reduce((a, d) => a + d.events, 0);
   const exports14 = d14.reduce((a, d) => a + d.exports, 0);
-  const liveLinks = (links?.links ?? []).filter((l) => l.status === 'live').length;
+  const linkSummary = canView('links') ? (stats?.links ?? null) : null;
+  const liveLinks = linkSummary?.live ?? 0;
   const clients = (fleet?.clients ?? []).reduce((a, c) => a + c.count, 0);
 
   main.append(
@@ -1261,8 +1319,7 @@ async function viewOverview(main) {
   if (asking) {
     needs.push({ level: 'review', icon: 'users', href: '#/users?tab=requests', text: `${fmt(asking)} access request${asking === 1 ? '' : 's'} waiting` });
   }
-  const soon = Date.now() + 7 * 86400e3;
-  const expiring = (links?.links ?? []).filter((l) => l.status === 'live' && l.expiresAt && Date.parse(l.expiresAt) < soon).length;
+  const expiring = linkSummary?.expiring7d ?? 0;
   if (expiring) {
     needs.push({ level: 'warning', icon: 'links', href: '#/links', text: `${fmt(expiring)} live link${expiring === 1 ? '' : 's'} expire${expiring === 1 ? 's' : ''} within 7 days` });
   }
@@ -1283,17 +1340,17 @@ async function viewOverview(main) {
   if (actions.length) main.append(el('section', { class: 'overview-actions', 'aria-label': 'Quick actions' },
     el('h2', {}, 'Quick actions'), el('div', { class: 'quick-actions' }, ...actions.map(([path, label, icon]) =>
       el('a', { class: 'btn', href: `#/${path}` }, navIcon(icon), label)))));
-  if (events14 === 0 && clients === 0 && liveLinks === 0 && fleet && links) {
+  if (events14 === 0 && clients === 0 && liveLinks === 0 && fleet && linkSummary) {
     main.append(el('p', { class: 'card zero-banner' }, 'Activity appears here as people use Lolly. Start by reviewing the design system and inviting your team.'));
   }
-  if ((canView('fleet') && !fleet) || (canView('links') && !links)) {
+  if ((canView('fleet') && !fleet) || (canView('links') && !linkSummary)) {
     main.append(el('p', { class: 'sub', role: 'status' }, 'Some connection or share-link data is unavailable. Refresh the page to try again.'));
   }
   main.append(
     el('div', { class: 'grid tiles overview-figures' },
       tile('Exports (14 days)', fmt(exports14)),
       tile('Active people (14 days)', fmt(summary.totals.activeUsers)),
-      ...(canView('links') ? [tile('Live share links now', links ? fmt(liveLinks) : 'Unavailable')] : []),
+      ...(canView('links') ? [tile('Live share links now', linkSummary ? fmt(liveLinks) : 'Unavailable')] : []),
     ),
     el('details', { class: 'ov-section overview-detail' },
       el('summary', {}, el('h2', { class: 'section-h' }, 'Usage and exports'), el('span', { class: 'muted' }, 'Last 14 days')),
@@ -3338,7 +3395,7 @@ function renderCollectionEditor(existing, known, nameOf, host, opener) {
 
 async function viewCatalog(main) {
   const [index, lifecycle, queue] = await Promise.all([
-    api('/catalog/assets/index.json'),
+    loadCatalogAssetIndex(),
     canAction('catalog.expire') ? api('/api/v1/catalog/lifecycle') : Promise.resolve({ rows: [] }),
     submissionQueue(),
   ]);
@@ -3362,7 +3419,7 @@ async function viewCatalog(main) {
   // the route the CLI and the app use. Opens in place above the tables.
   const submitHost = el('div', {});
   const submitAction = canAction('catalog.submit') ? el('button', { class: 'primary page-action', type: 'button', onclick: () => {
-    const panel = createSubmitPanel({ el, field, toast, assets: index.assets ?? [], directPublish: canAction('catalog.submit.direct'), onClose: () => { submitHost.replaceChildren(); submitAction.focus(); }, onSubmitted: (r) => { if (r.state === 'submitted') setTimeout(route, 1500); } });
+    const panel = createSubmitPanel({ el, field, toast, assets: index.assets ?? [], directPublish: canAction('catalog.submit.direct'), onClose: () => { submitHost.replaceChildren(); submitAction.focus(); }, onSubmitted: (r) => { invalidateCatalogAssetIndex(); if (r.state === 'submitted') setTimeout(route, 1500); } });
     submitHost.replaceChildren(panel.element);
     scrollIntoViewMotionSafe(submitHost);
     panel.focus();
@@ -3389,7 +3446,13 @@ async function viewCatalog(main) {
       entries.length
         ? dataTable(
             [{ label: '', w: '52px', sort: false }, { label: 'Asset', w: '200px' }, 'Type', 'Tags', 'State', { label: 'Expires', sort: 'date' }, { label: 'Actions', w: '272px', sort: false }],
-            entries.map((e) => catalogRow(e, onInspect)))
+            entries,
+            {
+              renderRow: (e) => catalogRow(e, onInspect),
+              sortValues: (e) => ['', `${e.asset?.name ?? ''} ${e.id}`.trim(), e.type, (e.tags ?? []).join(' '), e.state, e.validUntil ?? '', ''],
+              csvValues: (e) => ['', e.id, e.type, (e.tags ?? []).join(', '), e.state, e.validUntil ? when(e.validUntil) : '—', ''],
+              searchText: (e) => `${e.asset?.name ?? ''} ${e.id} ${e.type} ${(e.tags ?? []).join(' ')} ${e.provider ?? ''} ${e.state}`.toLowerCase(),
+            })
         : el('p', { class: 'empty' }, 'No catalog assets found. Mount a brand pack to populate this table.')),
     detailHost,
   );
@@ -3437,11 +3500,12 @@ let activeToolPolicyEditor = null;
 let activeAccountInspector = null;
 let renderedRouteHash = '';
 
+let _toolPolicyEditorFactory = null;
 function renderToolPolicyEditor(tool, host) {
-  const open = () => {
+  const mount = (factory) => {
     activeToolPolicyEditor?.dispose();
     const close = () => { activeToolPolicyEditor?.dispose(); activeToolPolicyEditor = null; host.replaceChildren(); };
-    activeToolPolicyEditor = createToolPolicyEditor(tool, { el, field, api, announce, chains: () => api('/api/v1/chains').then((reply) => reply.chains),
+    activeToolPolicyEditor = factory(tool, { el, field, api, announce, chains: () => api('/api/v1/chains').then((reply) => reply.chains),
       onClose: close,
       onSaved: () => { close(); toast(`Policy saved for ${tool.name}`); void route(); },
     });
@@ -3449,6 +3513,16 @@ function renderToolPolicyEditor(tool, host) {
     scrollIntoViewMotionSafe(host);
     const heading = host.querySelector('h2');
     if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
+  };
+  const open = () => {
+    const syncFactory = _toolPolicyEditorFactory || (typeof createToolPolicyEditor === 'function' ? createToolPolicyEditor : null);
+    if (syncFactory) { mount(syncFactory); return; }
+    import('./tool-policy-editor.js').then((mod) => {
+      _toolPolicyEditorFactory = mod.createToolPolicyEditor;
+      mount(_toolPolicyEditorFactory);
+    }).catch((err) => {
+      host.replaceChildren(el('p', { class: 'form-err', role: 'alert' }, err?.message || 'Could not load tool policy editor.'));
+    });
   };
   if (activeToolPolicyEditor) activeToolPolicyEditor.requestDiscard(open);
   else open();
@@ -8170,7 +8244,20 @@ async function viewGrants(main) {
     el('div', { class: 'card' },
       el('h2', {}, 'Active grants'),
       sorted.length
-        ? dataTable(['Principal', { label: 'Action', w: '180px' }, { label: 'Resource', w: '220px' }, 'Effect', { label: 'Actions', w: '1%', sort: false }], sorted.map(grantRow), { sortable: true, filter: true })
+        ? dataTable(
+            ['Principal', { label: 'Action', w: '180px' }, { label: 'Resource', w: '220px' }, 'Effect', { label: 'Actions', w: '1%', sort: false }],
+            sorted,
+            {
+              sortable: true,
+              filter: true,
+              renderRow: grantRow,
+              sortValues: (g) => [g.principal, g.action, g.resource, g.effect, ''],
+              searchText: (g) => {
+                const grp = g.principal.replace(/^group:/, '');
+                const label = programmeGroupNames.has(grp) ? groupLabel(grp) : '';
+                return `${g.principal} ${label} ${g.action} ${g.resource} ${g.effect} ${g.neverMatches ?? ''}`.toLowerCase();
+              },
+            })
         : el('p', { class: 'empty' }, 'No grants yet. Everyone has the permissions their role gives them. Add a grant to allow or deny one permission for a group or a person.')),
     composer,
   );
@@ -9310,6 +9397,26 @@ async function refreshWaitingCount() {
   return waitingCount;
 }
 
+const SESSION_TTL_MS = 60_000;
+let sessionCheckedAt = 0;
+let sessionRefreshPromise = null;
+function revalidateSessionInBackground() {
+  if (sessionRefreshPromise || !session?.console) return;
+  sessionRefreshPromise = api('/api/auth/session').then(
+    (next) => {
+      session = next;
+      sessionCheckedAt = Date.now();
+    },
+    (failure) => {
+      if (failure?.status === 401) {
+        session = null;
+        sessionCheckedAt = 0;
+        void signInGate();
+      }
+    },
+  ).finally(() => { sessionRefreshPromise = null; });
+}
+
 let disposeAgentView = null;
 async function route() {
   if (activeAccountInspector) {
@@ -9343,9 +9450,8 @@ async function route() {
   disposeAgentView?.(); disposeAgentView = null;
   releaseSubmissionFiles();
   renderedRouteHash = location.hash;
-  if (session?.console) {
-    try { session = await api('/api/auth/session'); }
-    catch (failure) { if (failure.status === 401) { await signInGate(); return; } }
+  if (session?.console && sessionCheckedAt > 0 && Date.now() - sessionCheckedAt >= SESSION_TTL_MS) {
+    revalidateSessionInBackground();
   }
   // Every navigation asks again; the rail below paints the cached count first.
   const counting = publicMode ? Promise.resolve(null) : refreshWaitingCount();
@@ -9393,6 +9499,12 @@ async function route() {
   } catch (err) {
     alertList = await alertsPromise;
     loading.remove();
+    if (err.status === 401) {
+      session = null;
+      sessionCheckedAt = 0;
+      await signInGate();
+      return;
+    }
     if (err.status === 403) {
       main.append(el('h1', {}, view.title),
         el('p', { class: 'sub' }, 'This section needs a permission your account does not have. An administrator can grant it.'),
@@ -9557,39 +9669,44 @@ function mountThemeToggle() {
 }
 
 async function boot() {
-  try {
-    const health = await api('/healthz');
+  if (typeof globalThis !== 'undefined' && typeof globalThis.__LW_CONSOLE_PROBE__ === 'function') {
+    globalThis.__LW_CONSOLE_PROBE__({
+      consoleNavigation, renderProjectDetail, actSessionObj, actToolObj, actProjectObj,
+      setReleaseSession: (value) => { session = value; },
+    });
+    return;
+  }
+  const healthPromise = api('/healthz').catch(() => null);
+  const brandPromise = applyBrandChrome().catch(() => {});
+  const configPromise = api('/api/auth/config').catch(() => null);
+  const sessionPromise = api('/api/auth/session').then(
+    (data) => ({ ok: true, data }),
+    (error) => ({ ok: false, error }),
+  );
+  const [health, , cfg, sessResult] = await Promise.all([
+    healthPromise, brandPromise, configPromise, sessionPromise,
+  ]);
+  if (health) {
     instanceName = health.name;
     if (typeof health.appUrl === 'string' && /^https?:\/\//.test(health.appUrl)) {
       lollyAppUrl = health.appUrl.replace(/\/+$/, '');
     }
     document.title = `${health.name} · Console`;
-  } catch { /* keep default */ }
-  // Brand the sign-in gate from the unauthenticated /api/brand endpoint, so the
-  // login screen inherits the instance's colours + fonts even on a gated
-  // instance (where the catalog itself is auth-only).
-  await applyBrandChrome().catch(() => {});
+  }
   updateFavicon();
   mountThemeToggle();
   applyRailState();
   window.addEventListener('resize', () => {
     for (const table of document.querySelectorAll('.tbl-scroll')) table.dispatchEvent(new Event('console-panel-visible'));
   });
-  // The instance's IdP display name (instance.json idp.displayName) — any OIDC
-  // issuer works, open/sovereign providers first-class; unset → generic "SSO".
-  try {
-    authConfig = await api('/api/auth/config');
+  if (cfg) {
+    authConfig = cfg;
     if (authConfig?.providerName) idpDisplayName = authConfig.providerName;
-  } catch { /* gate below re-fetches; views fall back to the generic name */ }
-  try {
-    session = await api('/api/auth/session');
-  } catch {
-    // Public sandbox: let an anonymous visitor read the docs without signing in,
-    // but only on a public route — every other path still gates, so admin
-    // sign-in stays reachable at /admin. The server mirrors this via publicDocs.
+  }
+  if (!sessResult.ok) {
     if (authConfig?.publicDocs && PUBLIC_VIEWS.has(currentRouteId())) {
       publicMode = true;
-      document.getElementById('theme-toggle')?.remove(); // the public header owns the toggle
+      document.getElementById('theme-toggle')?.remove();
       window.addEventListener('hashchange', route);
       await route();
       return;
@@ -9597,16 +9714,18 @@ async function boot() {
     await signInGate();
     return;
   }
+  session = sessResult.data;
+  sessionCheckedAt = Date.now();
   if (session.kind !== 'member') {
     gate([el('p', { class: 'gate-lede' }, 'You’re here on a guest link. Sign in with your work account to manage the deployment.')]);
     return;
   }
-  // Signed in: richer theming from the governed catalog (same tokens as the gate
-  // saw, plus any surface tint the pack defines). Idempotent over the gate's.
-  await applyPackTheme();
-  updateFavicon();
+  // Signed in: start route rendering while pack theming refines in parallel.
   window.addEventListener('hashchange', route);
-  await route();
+  await Promise.all([
+    route(),
+    applyPackTheme().then(() => updateFavicon()).catch(() => {}),
+  ]);
 }
 
 boot();

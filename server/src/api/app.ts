@@ -9213,12 +9213,13 @@ export function buildApp(deps: AppDeps): App {
   router.add('GET', '/api/v1/stats/overview', async (req, res) => {
     if (!(await requireAction(req, res, 'telemetry.view'))) return;
     const now = Date.now();
-    const [index, lifecycle, projects, sessions, audits] = await Promise.all([
+    const [index, lifecycle, projects, sessions, audits, allLinks] = await Promise.all([
       loadAssetIndexById(config.instance.pack),
       store.listLifecycle(),
       store.listProjects(),
       store.listSessionsFiltered({}),
       store.listAudit(),
+      store.listAllLinks(),
     ]);
     const rowById = new Map(lifecycle.map((r) => [r.assetId, r]));
     const byState = { live: 0, scheduled: 0, expired: 0, revoked: 0 };
@@ -9240,10 +9241,20 @@ export function buildApp(deps: AppDeps): App {
       if (e.action === 'session.conflict') conflicts30d += 1;
       else if (e.action === 'sessions.bulk') conflicts30d += Number(e.payload?.skipped ?? 0);
     }
+    const nowSec = Math.floor(now / 1000);
+    const soonSec = nowSec + 7 * 86400;
+    let liveLinks = 0;
+    let expiring7d = 0;
+    for (const l of allLinks) {
+      if (l.kind === 'project-invite' || l.revokedAt || l.exp <= nowSec) continue;
+      liveLinks += 1;
+      if (l.exp < soonSec) expiring7d += 1;
+    }
     sendJson(res, 200, {
       catalog: { total: index.size, byState },
       projects: { total: projects.length, active: projects.filter((p) => !p.archivedAt).length, top },
       sessions: { total: sessions.length, conflicts30d },
+      links: { live: liveLinks, expiring7d },
     }, { 'cache-control': 'private, max-age=30' });
   });
 

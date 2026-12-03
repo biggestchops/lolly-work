@@ -1,13 +1,74 @@
 // SPDX-License-Identifier: MPL-2.0
-/** One console source tree; revision URLs replace manually copied bundles. The
- *  revision algorithm lives in server/src/lib/console-revision.ts, which the
- *  server also uses before it calls an entry immutable. */
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+/** One console source tree; builds minified, code-split ESM + CSS into
+ *  console/dist/ with precompressed .br/.gz siblings and stamps one shared
+ *  revision URL in console/index.html. The revision algorithm lives in
+ *  server/src/lib/console-revision.ts, which the server also uses before it
+ *  calls an entry immutable. */
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { consoleAssetPlan as planOf } from '../server/src/lib/console-revision.ts';
 
 export const CONSOLE_DIR = fileURLToPath(new URL('../console/', import.meta.url));
+
+function loadEsbuild(): typeof import('esbuild') | null {
+  try {
+    return createRequire(import.meta.url)('esbuild') as typeof import('esbuild');
+  } catch {
+    return null;
+  }
+}
+
+function renderBundle(dir: string): Map<string, Buffer> {
+  const esbuild = loadEsbuild();
+  if (!esbuild) throw new Error('esbuild is required to bundle console assets');
+  const distDir = join(dir, 'dist');
+  const outputs = new Map<string, Buffer>();
+  const js = esbuild.buildSync({
+    entryPoints: [join(dir, 'app.js')],
+    bundle: true,
+    splitting: true,
+    minify: true,
+    format: 'esm',
+    target: ['es2022'],
+    outdir: distDir,
+    entryNames: '[name]',
+    chunkNames: '[name]-[hash]',
+    write: false,
+    logLevel: 'warning',
+  });
+  for (const out of js.outputFiles ?? []) {
+    outputs.set(basename(out.path), Buffer.from(out.contents));
+  }
+  const css = esbuild.buildSync({
+    entryPoints: [join(dir, 'styles.css')],
+    bundle: true,
+    minify: true,
+    external: ['/admin/*', '*.woff2', '*.woff', '*.ttf', '*.png', '*.svg', '*.ico'],
+    outfile: join(distDir, 'styles.css'),
+    write: false,
+    logLevel: 'warning',
+  });
+  for (const out of css.outputFiles ?? []) {
+    outputs.set(basename(out.path), Buffer.from(out.contents));
+  }
+  for (const [name, raw] of [...outputs.entries()]) {
+    if (raw.length <= 1024 || (!name.endsWith('.js') && !name.endsWith('.css'))) continue;
+    const br = brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 6 } });
+    if (br.length < raw.length) outputs.set(`${name}.br`, br);
+    const gz = gzipSync(raw, { level: 9 });
+    if (gz.length < raw.length) outputs.set(`${name}.gz`, gz);
+  }
+  return outputs;
+}
+
+function shouldBundle(dir: string, explicit?: boolean): boolean {
+  if (explicit !== undefined) return explicit;
+  if (existsSync(join(dir, 'dist'))) return true;
+  return resolve(dir) === resolve(CONSOLE_DIR) && loadEsbuild() !== null;
+}
 
 export function consoleAssetPlan(dir = CONSOLE_DIR): { revision: string; html: string; files: string[] } {
   return planOf(dir);
@@ -15,11 +76,35 @@ export function consoleAssetPlan(dir = CONSOLE_DIR): { revision: string; html: s
 
 export function checkConsoleAssets(dir = CONSOLE_DIR): string {
   const plan = consoleAssetPlan(dir);
-  if (readFileSync(join(dir, 'index.html'), 'utf8') !== plan.html) throw new Error('Console asset revision is stale; run pnpm console:build and commit console/index.html');
+  if (readFileSync(join(dir, 'index.html'), 'utf8') !== plan.html) {
+    throw new Error('Console asset revision is stale; run pnpm console:build and commit console/index.html');
+  }
+  if (existsSync(join(dir, 'dist')) && loadEsbuild()) {
+    const expected = renderBundle(dir);
+    const actualNames = readdirSync(join(dir, 'dist')).sort();
+    const expectedNames = [...expected.keys()].sort();
+    if (actualNames.join('|') !== expectedNames.join('|')) {
+      throw new Error('Console dist bundle is stale; run pnpm console:build and commit console/dist');
+    }
+    for (const [name, content] of expected) {
+      if (!readFileSync(join(dir, 'dist', name)).equals(content)) {
+        throw new Error(`Console dist bundle is stale (${name}); run pnpm console:build and commit console/dist`);
+      }
+    }
+  }
   return plan.revision;
 }
 
-export function buildConsoleAssets(dir = CONSOLE_DIR): string {
+export function buildConsoleAssets(dir = CONSOLE_DIR, options?: { bundle?: boolean }): string {
+  if (shouldBundle(dir, options?.bundle)) {
+    const outputs = renderBundle(dir);
+    const distDir = join(dir, 'dist');
+    rmSync(distDir, { recursive: true, force: true });
+    mkdirSync(distDir, { recursive: true });
+    for (const [name, content] of outputs) {
+      writeFileSync(join(distDir, name), content);
+    }
+  }
   const plan = consoleAssetPlan(dir);
   if (readFileSync(join(dir, 'index.html'), 'utf8') !== plan.html) writeFileSync(join(dir, 'index.html'), plan.html);
   return plan.revision;

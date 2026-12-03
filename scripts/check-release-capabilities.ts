@@ -111,10 +111,11 @@ try {
       const entry = await loadConsoleModuleGraph({ html, base, context: dom.getInternalVMContext(), read: async url => {
         const response = await fetch(url);
         assert.equal(response.status, 200, `HTML-selected module must be shipped: ${new URL(url).pathname}`);
-        const entry = new URL(url).search !== '';
-        assert.equal(response.headers.get('cache-control'), entry ? CONSOLE_ENTRY : CONSOLE_FILE,
-          entry ? 'the revision-named entry module must be immutable' : 'imported admin modules must revalidate');
-        if (!entry) assert.match(response.headers.get('etag') ?? '', STRONG_TAG, 'imported admin modules must carry a strong validator');
+        const parsedUrl = new URL(url);
+        const immutable = parsedUrl.search !== '' || /^\/admin\/dist\/[^/]+-[A-Z0-9]{8}\.js$/i.test(parsedUrl.pathname);
+        assert.equal(response.headers.get('cache-control'), immutable ? CONSOLE_ENTRY : CONSOLE_FILE,
+          immutable ? 'the revision-named entry or hashed chunk must be immutable' : 'imported admin modules must revalidate');
+        if (!immutable) assert.match(response.headers.get('etag') ?? '', STRONG_TAG, 'imported admin modules must carry a strong validator');
         const source = await response.text();
         assert.equal(source, await readFile(join(CONSOLE_DIR, decodeURIComponent(new URL(url).pathname.slice('/admin/'.length))), 'utf8'), 'served module bytes must match the console source');
         return source;

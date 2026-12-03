@@ -78,15 +78,26 @@ export async function regularSourceFile(root: string, rel: string): Promise<{ pa
 
 const fileValidators = new Map<string, { version: string; etag: string; length: number; encoding?: 'br' | 'gzip' }>();
 const VALIDATOR_LIMIT = 8192;
+const compressedCache = new Map<string, Buffer>();
+const COMPRESSED_CACHE_LIMIT = 512;
 
 const isText = (type: string) => /^(?:text\/|application\/(?:[a-z0-9.+-]*json|javascript|xml|wasm)|image\/svg\+xml)/i.test(type);
 
 /** Origin compression never rewrites stored bytes or their signed digests. */
-export function encodeText(req: IncomingMessage, bytes: Buffer, type: string): { bytes: Buffer; encoding?: 'br' | 'gzip' } {
+export function encodeText(req: IncomingMessage, bytes: Buffer, type: string, sha256?: string): { bytes: Buffer; encoding?: 'br' | 'gzip' } {
   if (bytes.length <= 1024 || !isText(type) || req.headers.range) return { bytes };
   const encoding = preferredEncoding(req.headers['accept-encoding']);
   if (!encoding) return { bytes };
+  const cacheKey = sha256 ? `${sha256}:${encoding}` : null;
+  if (cacheKey) {
+    const hit = compressedCache.get(cacheKey);
+    if (hit) return hit.length < bytes.length ? { bytes: hit, encoding } : { bytes };
+  }
   const encoded = encoding === 'br' ? brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }) : gzipSync(bytes);
+  if (cacheKey) {
+    if (compressedCache.size >= COMPRESSED_CACHE_LIMIT) compressedCache.delete(compressedCache.keys().next().value!);
+    compressedCache.set(cacheKey, encoded);
+  }
   return encoded.length < bytes.length ? { bytes: encoded, encoding } : { bytes };
 }
 
@@ -116,7 +127,7 @@ export interface ByteDelivery {
 
 export function sendBytes(req: IncomingMessage, res: ServerResponse, bytes: Buffer, options: ByteDelivery): void {
   const hash = options.sha256 ?? createHash('sha256').update(bytes).digest('hex');
-  const encoded = options.encoded ?? (options.compression !== false ? encodeText(req, bytes, options.contentType) : { bytes });
+  const encoded = options.encoded ?? (options.compression !== false ? encodeText(req, bytes, options.contentType, hash) : { bytes });
   const etag = `"${encoded.encoding ? `${createHash('sha256').update(encoded.bytes).digest('hex')}-${encoded.encoding}` : hash}"`;
   const headers: Record<string, string> = { 'content-type': options.contentType, etag, 'referrer-policy': 'no-referrer', ...options.headers };
   if (options.modified) headers['last-modified'] = options.modified.toUTCString();
