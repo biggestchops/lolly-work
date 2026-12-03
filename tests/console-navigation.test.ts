@@ -346,3 +346,38 @@ test('brand pages keep a page heading when publication is disabled', async () =>
     assert.match(main.textContent, /Brand pages are off/);
   } finally { p.dom.window.close(); }
 });
+
+test('section tabs track the active button with a transform indicator and respect reduced motion', async () => {
+  const p = page();
+  try {
+    let reduced = false;
+    p.w.matchMedia = (q: string) => ({ matches: q.includes('prefers-reduced-motion: reduce') ? reduced : false });
+    const tabs = p.helpers.sectionTabs('Accounts', [
+      { id: 'directory', label: 'Directory', content: p.helpers.el('div', {}, 'Dir') },
+      { id: 'requests', label: 'Requests', content: p.helpers.el('div', {}, 'Req') },
+    ]);
+    p.w.document.body.append(tabs.element);
+    const indicator = tabs.element.querySelector('.section-tabs-indicator');
+    assert.ok(indicator, 'tablist renders an indicator element');
+    assert.equal(indicator.getAttribute('aria-hidden'), 'true');
+    assert.equal(indicator.style.opacity, '0', 'jsdom zero-width buttons keep the indicator hidden');
+
+    const [first, second] = [...tabs.element.querySelectorAll('[role=tab]')] as any[];
+    Object.defineProperties(first, { offsetLeft: { value: 0 }, offsetTop: { value: 0 }, offsetWidth: { value: 100 }, offsetHeight: { value: 36 } });
+    Object.defineProperties(second, { offsetLeft: { value: 110 }, offsetTop: { value: 0 }, offsetWidth: { value: 120 }, offsetHeight: { value: 36 } });
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(indicator.style.opacity, '1');
+    assert.equal(indicator.classList.contains('is-ready'), false, 'initial placement snaps without sliding');
+    assert.equal(indicator.style.transform, 'translate3d(10px, 39px, 0) scaleX(80)');
+
+    second.click();
+    assert.equal(indicator.classList.contains('is-ready'), true, 'subsequent switch enables smooth glide');
+    assert.equal(indicator.style.transform, 'translate3d(120px, 39px, 0) scaleX(100)');
+
+    reduced = true;
+    first.click();
+    assert.equal(indicator.classList.contains('is-ready'), false, 'reduced motion disables indicator glide');
+    assert.equal(indicator.style.transform, 'translate3d(10px, 39px, 0) scaleX(80)');
+  } finally { p.dom.window.close(); }
+});

@@ -177,7 +177,11 @@
      8 timings in two units. Fold call sites family by family as each is touched. */
   --fs-2xs: 10px; --fs-xs: 11px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 14px; --fs-xl: 16px;
   --sp-1: 2px; --sp-2: 4px; --sp-3: 6px; --sp-4: 8px; --sp-5: 10px; --sp-6: 12px; --sp-7: 16px; --sp-8: 24px;
-  --dur-1: .12s; --dur-2: .18s; --dur-3: .3s;
+  --dur-instant: .075s; --dur-1: .12s; --dur-2: .18s; --dur-3: .3s; --dur-4: .42s;
   --ease-out: cubic-bezier(.32, .72, 0, 1);
+  --ease-in: cubic-bezier(.64, 0, .78, 0);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+  --ease-spring-snappy: linear(0, .452 7.8%, .803 16.1%, 1.008 24.9%, 1.076 31.8%, 1.059 41.2%, 1.016 54.8%, .998 72%, 1);
+  --ease-spring-gentle: linear(0, .291 8.4%, .598 17.6%, .835 27.3%, .978 37.3%, 1.036 47.4%, 1.028 60.2%, 1.006 76.8%, 1);
   --track-label: .06em;
 }

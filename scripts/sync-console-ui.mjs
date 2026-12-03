@@ -20,12 +20,13 @@ const slice = (text, start, end) => {
 const colors = {
   foreground: '--ink', 'muted-foreground': '--muted', background: '--plane',
   card: '--surface', popover: '--surface', muted: '--grid', primary: '--accent',
-  'primary-foreground': '--on-accent', border: '--baseline', input: '--baseline',
-  ring: '--accent', destructive: '--critical', accent: '--grid',
+  'primary-text': '--accent', 'primary-foreground': '--on-accent',
+  border: '--baseline', input: '--baseline', ring: '--accent',
+  destructive: '--critical', 'destructive-text': '--critical', accent: '--grid',
 };
 const adapt = text => text.replace(/hsl\(var\(--([\w-]+)\)(?:\s*\/\s*([.\d]+))?\)/g, (all, name, alpha) => {
   if (!colors[name]) throw new Error(`Unmapped web-shell color: ${name}`);
-  return alpha ? `color-mix(in srgb, var(${colors[name]}) ${Number(alpha) * 100}%, transparent)` : `var(${colors[name]})`;
+  return alpha ? `color-mix(in srgb, var(${colors[name]}) ${Number((Number(alpha) * 100).toFixed(2))}%, transparent)` : `var(${colors[name]})`;
 });
 const tokens = read('tokens.css'), fields = read('parts/fields.css'), buttons = read('parts/buttons.css');
 const foundation = slice(tokens, '/* @generated-chrome-tokens start */', '/* @generated-chrome-tokens end */')

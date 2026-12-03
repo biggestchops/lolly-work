@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0
  * Generated from the Lolly web shell. Do not edit component recipes here.
- * Source CSS SHA-256: 2362e1344ad6f9c13ca174f12c0338f287becb93aaacf407089d9c74101964e9
+ * Source CSS SHA-256: fa172db7095cfa31dbbad8feae067464a84bd60b77276f534047e5790305bfd9
  * Update: node scripts/sync-console-ui.mjs --source <lolly checkout>
  */
 :root { --space: 8px; --a11y-fs: 1; --font-brand: var(--font-sans, var(--font-sys)); --font-mono: var(--font-mono-sys); }
@@ -12,13 +12,17 @@
   --edge-faint: inset 0 0 0 1px color-mix(in srgb, var(--ink) 10%, transparent);
   --edge-strong: inset 0 0 0 1px color-mix(in srgb, var(--ink) 18%, transparent);
   /* elevation - control / raised / floating / drawer / modal */
-  --shadow-1: 0 1px 3px hsl(0 0% 0% / .13);
+  --shadow-1: 0 1px 3px color-mix(in srgb, var(--ui-color-action-primary) 15%, transparent);
   --shadow-2: 0 4px 14px hsl(0 0% 0% / .18);
   --shadow-3: 0 8px 28px hsl(0 0% 0% / .22);
   --shadow-4: 0 12px 36px hsl(0 0% 0% / .26);
   --shadow-5: 0 24px 60px hsl(0 0% 0% / .3);
+  --shadow-rail: 1rem 0 1rem -1rem #0002;
+  --shadow-sidebar: 1px 0 3px -3px #0001, 1rem 0 .5rem -.5rem #0001;
   /* glass top-light */
   --bevel: inset 0 1px hsl(0 0% 100% / .1);
+  --bevel-inset: inset 0 0px 2px color-mix(in srgb, var(--ink) 25%, transparent), inset -.5px 2px 5px #0001, 0 .25px var(--ui-color-surface-raised);
+  --bevel-input-well: inset 3px 3px 12px -4px var(--ui-color-surface-canvas);
   /* focus rings */
   --ring-focus: 0 0 0 3px color-mix(in srgb, var(--accent) 15%, transparent);
   --ring-focus-strong: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
@@ -49,8 +53,14 @@
   --dur-1: .12s;
   --dur-2: .18s;
   --dur-3: .3s;
+  --dur-4: .42s;
+  --dur-instant: .075s;
   --ease-out: cubic-bezier(.32, .72, 0, 1);
+  --ease-in: cubic-bezier(.64, 0, .78, 0);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
   --ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --ease-spring-snappy: linear(0, .452 7.8%, .803 16.1%, 1.008 24.9%, 1.076 31.8%, 1.059 41.2%, 1.016 54.8%, .998 72%, 1);
+  --ease-spring-gentle: linear(0, .291 8.4%, .598 17.6%, .835 27.3%, .978 37.3%, 1.036 47.4%, 1.028 60.2%, 1.006 76.8%, 1);
   /* stacking - names for what were magic numbers (99999/100000) */
   --z-chrome: 20;
   --z-overlay: 50;
@@ -62,6 +72,7 @@
 :root {
   --ui-color-text-default: var(--ink);
   --ui-color-text-muted: var(--muted);
+  --ui-color-text-accent: var(--accent);
   --ui-color-surface-canvas: var(--plane);
   --ui-color-surface-raised: var(--surface);
   --ui-color-surface-overlay: var(--surface);
@@ -70,6 +81,7 @@
   --ui-color-action-on-primary: var(--on-accent);
   --ui-color-selection-surface: color-mix(in srgb, var(--accent) 12%, transparent);
   --ui-color-selection-border: var(--accent);
+  --ui-color-selection-handle: hsl(0 0% 100%);
   --ui-color-border-default: var(--baseline);
   --ui-color-focus-ring: var(--accent);
   --ui-color-syntax-keyword: var(--accent);
@@ -80,8 +92,8 @@
   --ui-color-syntax-type: var(--accent);
   --ui-color-syntax-operator: var(--ui-color-text-muted);
   --ui-color-status-danger: var(--critical);
-  --ui-color-status-danger-surface: color-mix(in srgb, var(--critical) 7.000000000000001%, transparent);
-  --ui-color-status-notice-surface: color-mix(in srgb, var(--accent) 7.000000000000001%, transparent);
+  --ui-color-status-danger-surface: color-mix(in srgb, var(--critical) 7%, transparent);
+  --ui-color-status-notice-surface: color-mix(in srgb, var(--accent) 7%, transparent);
   --ui-size-target: 44px;
   --ui-size-icon-sm: calc(14px * var(--a11y-fs));
   --ui-size-icon-md: calc(16px * var(--a11y-fs));
@@ -104,15 +116,19 @@
   --ui-elevation-floating: var(--shadow-3);
   --ui-elevation-sheet: var(--shadow-4);
   --ui-elevation-overlay: var(--shadow-5);
+  --ui-elevation-rail: var(--shadow-rail);
+  --ui-elevation-sidebar: var(--shadow-sidebar);
   --ui-edge-default: var(--edge);
   --ui-edge-faint: var(--edge-faint);
   --ui-edge-strong: var(--edge-strong);
   --ui-effect-bevel: var(--bevel);
+  --ui-effect-inset: var(--bevel-inset);
   --ui-effect-focus-halo: var(--ring-focus);
   --ui-effect-selected: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
   --ui-effect-accent-ring: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
   --ui-effect-selection-ring: 0 0 0 2px var(--ui-color-selection-border);
   --ui-effect-selection-ring-hover: 0 0 0 2px color-mix(in srgb, var(--ui-color-selection-border) 40%, transparent);
+  --ui-effect-input-well: var(--bevel-input-well);
   --ui-type-display: calc(64px * var(--a11y-fs));
   --ui-type-heading: calc(28px * var(--a11y-fs));
   --ui-type-lead: calc(18px * var(--a11y-fs));
@@ -130,10 +146,15 @@
   --ui-type-help: var(--fs-xs);
   --ui-type-weight-section: 600;
   --ui-type-weight-label: 600;
+  --ui-motion-press: var(--dur-instant);
   --ui-motion-feedback: var(--dur-1);
   --ui-motion-overlay: var(--dur-2);
   --ui-motion-navigation: var(--dur-3);
+  --ui-motion-stage: var(--dur-4);
   --ui-motion-standard: var(--ease-out);
+  --ui-motion-exit: var(--ease-in);
+  --ui-motion-spring: var(--ease-spring-snappy);
+  --ui-motion-spring-gentle: var(--ease-spring-gentle);
   --ui-layer-chrome: var(--z-chrome);
   --ui-layer-overlay: var(--z-overlay);
   --ui-layer-toast: var(--z-toast);
@@ -148,7 +169,7 @@
 
   /* The checkbox tick. A glyph inside a data-URI can't read a token, and the
      tick sits on `--primary` - which is a near-black teal on light and a mid
-     green on dark/brand - so the ink genuinely has to flip. Two variants,
+     Pine Green on dark/brand - so the ink genuinely has to flip. Two variants,
      both here, rather than a colour that is legible on neither. */
   --field-tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E");
 }
@@ -414,7 +435,7 @@
 .btn,
 :where(button),
 .tool-actions button:not(.btn),
-.docs-listen, .docs-edition {                     /* docs/build.ts - /info's Listen and print-edition controls */
+.docs-edition {                                   /* docs/build.ts - /info's print-edition control */
   text-decoration: none;
   padding: 5px 14px;
   background: var(--ui-color-surface-canvas);
@@ -445,6 +466,36 @@
   outline-offset: 2px;
 }
 
+/* Labelled actions share their anatomy in toolbars and dialog footers. */
+.btn--labelled {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: var(--ui-size-target);
+  box-sizing: border-box;
+}
+.btn > svg,
+.tool-actions button > svg {
+  width: var(--ui-size-icon-md);
+  height: var(--ui-size-icon-md);
+  flex: none;
+}
+.btn--labelled > .btn-label { white-space: nowrap; }
+.action-toolbar.is-compact .btn--labelled > .btn-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.action-toolbar.is-compact .btn--labelled {
+  min-width: var(--ui-size-target);
+  padding-inline: var(--sp-2);
+}
+
 /* Small size - folds brand-studio's .be-btn--sm/.be-add--sm, a byte-identical
    duplicate (this was previously just a comment claiming the generalisation;
    the declaration itself hadn't actually been merged). */
@@ -462,7 +513,7 @@
 }
 .btn--ghost:hover:not(:disabled),
 .be-btn:hover:not(:disabled), .be-add:hover:not(:disabled) {   /* brand-studio.css - identical hover */
-  border-color: color-mix(in srgb, var(--accent) 55.00000000000001%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 .btn--ghost:hover:not(:disabled) { background: var(--ui-color-surface-muted); }
 

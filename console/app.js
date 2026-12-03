@@ -146,9 +146,28 @@ const fmt = (n) => n >= 10_000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` 
 // so switching tasks never drops typed filters or selection.
 function sectionTabs(name, sections, initial = sections[0]?.id, onSelect = () => {}) {
   const tablist = el('div', { class: 'section-tabs', role: 'tablist', 'aria-label': name });
+  const indicator = el('span', { class: 'section-tabs-indicator', 'aria-hidden': 'true' });
   const buttons = new Map(), panels = new Map(), counts = new Map();
-  const select = (id, focus = false) => {
+  let activeId = null, indicatorPlaced = false;
+  const placeIndicator = (animate = false) => {
+    const button = activeId ? buttons.get(activeId) : null;
+    if (!button || !tablist.isConnected || button.offsetWidth === 0) {
+      indicator.style.opacity = '0';
+      return;
+    }
+    const inset = button.offsetWidth > 28 ? 10 : 0;
+    const x = button.offsetLeft + inset;
+    const w = Math.max(1, button.offsetWidth - inset * 2);
+    const y = button.offsetTop + button.offsetHeight + 3;
+    const shouldAnimate = animate && indicatorPlaced && !consoleReducedMotion();
+    indicator.classList.toggle('is-ready', shouldAnimate);
+    indicator.style.transform = `translate3d(${x}px, ${y}px, 0) scaleX(${w})`;
+    indicator.style.opacity = '1';
+    indicatorPlaced = true;
+  };
+  const select = (id, focus = false, animate = true) => {
     if (!buttons.has(id)) return;
+    activeId = id;
     for (const [key, button] of buttons) {
       button.setAttribute('aria-selected', String(key === id));
       button.tabIndex = key === id ? 0 : -1;
@@ -157,6 +176,7 @@ function sectionTabs(name, sections, initial = sections[0]?.id, onSelect = () =>
         for (const table of panels.get(key).querySelectorAll('.tbl-scroll')) table.dispatchEvent(new Event('console-panel-visible'));
       });
     }
+    placeIndicator(animate);
     if (focus) buttons.get(id).focus();
     onSelect(id);
   };
@@ -175,9 +195,19 @@ function sectionTabs(name, sections, initial = sections[0]?.id, onSelect = () =>
     });
     buttons.set(section.id, button); panels.set(section.id, panel); tablist.append(button);
   }
-  select(buttons.has(initial) ? initial : sections[0]?.id);
+  tablist.append(indicator);
+  select(buttons.has(initial) ? initial : sections[0]?.id, false, false);
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => placeIndicator(false));
+  if (typeof ResizeObserver === 'function') new ResizeObserver(() => placeIndicator(false)).observe(tablist);
   return { element: el('div', { class: 'section-workspace' }, tablist, ...panels.values()), select,
-    setCount: (id, value) => { const count = counts.get(id); if (count) { count.textContent = String(value); count.hidden = !value; } } };
+    setCount: (id, value) => {
+      const count = counts.get(id);
+      if (count) {
+        count.textContent = String(value);
+        count.hidden = !value;
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => placeIndicator(false));
+      }
+    } };
 }
 const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 // Seconds → a compact duration ("45s" / "38m" / "6.2h" / "3.1d"); ≤0/NaN → '0m'.
@@ -514,16 +544,44 @@ function loadingCard(label) {
       ...Array.from({ length: 4 }, () => el('div', { class: 'sk-row' }))));
 }
 
-function showTip(evt, html) {
-  $tip.innerHTML = html;
-  $tip.hidden = false;
+let _tipFrame = 0, _tipPending = null, _tipHtml = '', _tipW = 0, _tipH = 0;
+function paintTip() {
+  _tipFrame = 0;
+  const next = _tipPending;
+  if (!next || !$tip) return;
+  _tipPending = null;
+  const changed = next.html !== _tipHtml;
+  if (changed) {
+    $tip.innerHTML = next.html;
+    _tipHtml = next.html;
+  }
+  const wasHidden = $tip.hidden;
+  if (wasHidden) $tip.hidden = false;
+  if (changed || wasHidden || !_tipW || !_tipH) {
+    _tipW = $tip.offsetWidth;
+    _tipH = $tip.offsetHeight;
+  }
   const pad = 12;
-  const x = Math.min(evt.clientX + pad, window.innerWidth - $tip.offsetWidth - pad);
-  const y = Math.min(evt.clientY + pad, window.innerHeight - $tip.offsetHeight - pad);
-  $tip.style.left = `${x}px`;
-  $tip.style.top = `${y}px`;
+  const x = Math.max(pad, Math.min(next.clientX + pad, window.innerWidth - _tipW - pad));
+  const y = Math.max(pad, Math.min(next.clientY + pad, window.innerHeight - _tipH - pad));
+  $tip.style.transform = `translate3d(${x}px, ${y}px, 0)`;
 }
-const hideTip = () => { $tip.hidden = true; };
+function showTip(evt, html) {
+  _tipPending = { clientX: evt.clientX, clientY: evt.clientY, html };
+  if (typeof requestAnimationFrame !== 'function') {
+    paintTip();
+    return;
+  }
+  if (!_tipFrame) _tipFrame = requestAnimationFrame(paintTip);
+}
+const hideTip = () => {
+  _tipPending = null;
+  if (_tipFrame && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(_tipFrame);
+    _tipFrame = 0;
+  }
+  if ($tip) $tip.hidden = true;
+};
 
 // ── charts ──────────────────────────────────────────────────────────────────
 const SERIES = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)'];
@@ -4374,11 +4432,17 @@ async function viewAudit(main, params) {
     ? ` · ${fmt(chain.unkeyed)} early ${chain.unkeyed === 1 ? 'entry carries' : 'entries carry'} no signature`
     : '';
   const strip = el('div', { class: 'chain', role: 'img', 'aria-label': `audit chain, ${total} events, ${chain.ok ? `intact${retiredNote}${unkeyedNote}` : `broken at ${chain.badSeq}`}` },
-    ...events.map((evt) => el('div', {
-      class: `seg${chain.ok === false && evt.seq >= (chain.badSeq ?? 0) ? ' bad' : ''}`,
-      onmousemove: (e) => showTip(e, `<div class="t-title">#${evt.seq} · ${when(evt.at)}</div><div>${evt.actor}</div><div><b>${evt.action}</b> → ${evt.subject}</div>`),
-      onmouseleave: hideTip,
-    })));
+    ...events.map((evt) => {
+      let tipHtml = '';
+      return el('div', {
+        class: `seg${chain.ok === false && evt.seq >= (chain.badSeq ?? 0) ? ' bad' : ''}`,
+        onmousemove: (e) => {
+          if (!tipHtml) tipHtml = `<div class="t-title">#${evt.seq} · ${when(evt.at)}</div><div>${evt.actor}</div><div><b>${evt.action}</b> → ${evt.subject}</div>`;
+          showTip(e, tipHtml);
+        },
+        onmouseleave: hideTip,
+      });
+    }));
   const hdr = await activityHeader('Every audited event per day, all actions.', [
     { key: 'a', label: 'Events', match: ['*'] },
   ]);
@@ -5340,7 +5404,7 @@ async function viewUsers(main, params) {
   // follows that lifecycle without pulling its router/build into this shell.
   let activeDetail = null;
   async function openDetail(initialU) {
-    activeDetail?.close();
+    activeDetail?.close(false, true);
     const opener = document.activeElement;
     let u = initialU, grants = [], identities = null, password = null;
     let closed = false, activeTab = 'overview', savingGroups = false;
@@ -5358,7 +5422,7 @@ async function viewUsers(main, params) {
         el('p', { class: 'sub flush' }, u.email)), closeButton);
     const isCurrent = () => !closed && activeDetail?.dialog === dialog && detailHost.isConnected;
     const groupsDirty = () => groupDraft.size !== (u.localGroups ?? []).length || (u.localGroups ?? []).some(name => !groupDraft.has(name));
-    const closeDetail = (restoreFocus = true) => {
+    const closeDetail = (restoreFocus = true, immediate = false) => {
       if (closed) return;
       closed = true;
       window.removeEventListener('hashchange', onNavigate);
@@ -5367,9 +5431,30 @@ async function viewUsers(main, params) {
       const notification = dialog.querySelector('#toast');
       if (notification) document.body.append(notification);
       document.documentElement.classList.remove('account-inspector-open');
-      if (dialog.open) dialog.close();
-      dialog.remove();
-      if (restoreFocus && opener?.isConnected) opener.focus();
+      const finish = () => {
+        if (dialog.open) dialog.close();
+        dialog.remove();
+        if (restoreFocus && !activeDetail && opener?.isConnected) opener.focus();
+      };
+      if (immediate || !dialog.open || typeof dialog.animate !== 'function' || consoleReducedMotion()) {
+        finish();
+        return;
+      }
+      const mobile = typeof matchMedia === 'function' && matchMedia('(max-width: 700px)').matches;
+      const outTransform = mobile ? 'translateY(100%)' : 'translateX(100%)';
+      const easing = (typeof getComputedStyle === 'function' && getComputedStyle(dialog).getPropertyValue('--ease-in').trim())
+        || 'cubic-bezier(.64, 0, .78, 0)';
+      dialog.classList.add('is-closing');
+      try {
+        const anim = dialog.animate(
+          [{ transform: 'translate3d(0, 0, 0)' }, { transform: outTransform }],
+          { duration: 140, easing, fill: 'forwards' },
+        );
+        if (anim?.finished && typeof anim.finished.then === 'function') anim.finished.then(finish, finish);
+        else finish();
+      } catch {
+        finish();
+      }
     };
     const requestClose = (afterClose = closeDetail) => {
       if (savingGroups) { announce('Wait for the local groups to finish saving.'); return; }
@@ -5390,7 +5475,7 @@ async function viewUsers(main, params) {
     // mutations are in flight. Their late replies cannot reopen an old account.
     const openedHash = location.hash;
     const onNavigate = () => {
-      if (location.hash !== openedHash && !groupsDirty() && !newGroupDraft.trim() && !savingGroups) closeDetail(false);
+      if (location.hash !== openedHash && !groupsDirty() && !newGroupDraft.trim() && !savingGroups) closeDetail(false, true);
     };
     window.addEventListener('hashchange', onNavigate);
     dialog.addEventListener('cancel', event => { event.preventDefault(); requestClose(); });
@@ -8976,7 +9061,7 @@ function consoleNavigation(current) {
     const opened = group.ids.includes(current);
     const node = el(group.collapsible ? 'details' : 'section', {
       class: 'rail-group', 'aria-label': group.title, open: group.collapsible && opened ? '' : null,
-      hidden: group.searchOnly ? '' : null,
+      hidden: group.searchOnly ? '' : null, 'data-search-only': group.searchOnly ? '' : null,
     }, group.title === 'Settings' ? null : el(group.collapsible ? 'summary' : 'h2', { class: 'rail-group-title' }, group.title),
     ...group.ids.map(id => el('a', { href: `#/${id}`, 'aria-current': id === active && !group.searchOnly ? 'page' : null,
       title: VIEWS[id].title, 'data-search': NAV_TERMS[id] ?? '' }, navIcon(id), el('span', {}, VIEWS[id].title),
@@ -9014,10 +9099,50 @@ function consoleNavigation(current) {
   return el('nav', { id: 'rail-nav', 'aria-label': 'Console sections' }, picker, search, ...groups.map(({ node }) => node), empty);
 }
 
+function consoleReducedMotion() {
+  try { return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches; }
+  catch { return false; }
+}
+
+function runConsoleTransition(mutate) {
+  if (typeof document !== 'undefined' && !consoleReducedMotion() && typeof document.startViewTransition === 'function') {
+    document.startViewTransition(mutate);
+    return;
+  }
+  mutate();
+}
+
+function syncRailCurrent(rail, current) {
+  const active = SETTINGS_ROUTES.includes(current) ? 'instance' : current;
+  const picker = rail.querySelector('.mobile-section-picker');
+  if (picker) picker.value = current;
+  for (const link of rail.querySelectorAll('#rail-nav a[href^="#/"]')) {
+    const searchOnly = link.closest('.rail-group')?.hasAttribute('data-search-only');
+    if (!searchOnly && link.getAttribute('href') === `#/${active}`) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+    if (link.getAttribute('href') === `#/${current}`) {
+      const details = link.closest('details.rail-group');
+      if (details && !details.hasAttribute('data-search-only')) details.open = true;
+    }
+  }
+  paintWaitingCount();
+}
+
 function shell(current, content) {
+  $app.classList.remove('public');
+  const sessionKey = `${session?.user?.email ?? ''}:${session?.user?.role ?? ''}:${instanceName}:${session?.providerLogoutPath ?? ''}`;
+  const existingRail = $app.querySelector(':scope > aside.rail');
+  const existingMain = $app.querySelector(':scope > main');
+  if (existingRail && existingMain && existingRail.getAttribute('data-session-key') === sessionKey) {
+    syncRailCurrent(existingRail, current);
+    runConsoleTransition(() => existingMain.replaceWith(content));
+    applyRailState();
+    document.querySelector('#rail-nav a[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    return;
+  }
   const logo = brandLogoEl('brand-logo--rail');
   $app.replaceChildren(
-    el('aside', { class: 'rail' },
+    el('aside', { class: 'rail', 'data-session-key': sessionKey },
       logo
         ? el('div', { class: 'brand brand--logo' }, logo, el('small', { class: 'brand-sub' }, instanceName))
         : el('div', { class: 'brand' }, el('span', { class: 'brand-name' }, instanceName), el('small', {}, 'Administration')),
@@ -9190,7 +9315,7 @@ async function route() {
   if (activeAccountInspector) {
     const inspector = activeAccountInspector, targetHash = location.hash;
     const proceed = () => {
-      inspector.close(false);
+      inspector.close(false, true);
       history.replaceState(null, '', `${location.pathname}${location.search}${targetHash}`);
       void route();
     };
@@ -9199,7 +9324,7 @@ async function route() {
       inspector.requestDiscard(proceed);
       return;
     }
-    inspector.close(false);
+    inspector.close(false, true);
   }
   if (activeToolPolicyEditor) {
     const targetHash = location.hash;
@@ -9253,16 +9378,20 @@ async function route() {
   const view = VIEWS[id] ?? VIEWS.overview;
   // id + tabindex make <main> the skip-link target and focus anchor.
   const main = el('main', { id: 'main', tabindex: '-1' });
+  const hasSettingsBack = SETTINGS_ROUTES.includes(id) && canView('instance');
+  if (hasSettingsBack) main.append(el('p', { class: 'settings-back' }, el('a', { href: '#/instance' }, '← Settings')));
   (publicMode ? publicShell : shell)(id, main);
-  // Loading state: shown synchronously, swapped when the view resolves (or is
-  // replaced by the view's own empty/error state / the catch below).
+  // Loading state: shown synchronously, swapped in the same microtask when the
+  // view + alerts settle so content never shifts vertically after first paint.
   const loading = loadingCard(view.title);
   main.append(loading);
-  const alerts = publicMode ? Promise.resolve([]) : deploymentAlerts();
+  const alertsPromise = publicMode ? Promise.resolve([]) : deploymentAlerts();
+  let alertList = [];
   try {
     if (!publicMode && (id === 'instance' || LEGACY_INSTANCE_VIEWS.includes(id)) && !canView(id)) throw Object.assign(new Error('Permission required'), { status: 403 });
-    await view.render(main, params);
+    [, alertList] = await Promise.all([view.render(main, params), alertsPromise]);
   } catch (err) {
+    alertList = await alertsPromise;
     loading.remove();
     if (err.status === 403) {
       main.append(el('h1', {}, view.title),
@@ -9278,9 +9407,14 @@ async function route() {
     }
   }
   loading.remove();
-  showAlertBanner(main, await alerts);
+  showAlertBanner(main, alertList);
   if (!main.isConnected) return;
-  if (SETTINGS_ROUTES.includes(id) && canView('instance')) main.prepend(el('p', { class: 'settings-back' }, el('a', { href: '#/instance' }, '← Settings')));
+  if (hasSettingsBack && !main.querySelector(':scope > .settings-back')) {
+    const backEl = el('p', { class: 'settings-back' }, el('a', { href: '#/instance' }, '← Settings'));
+    const bannerEl = main.querySelector(':scope > .alert-banner');
+    if (bannerEl) bannerEl.after(backEl);
+    else main.prepend(backEl);
+  }
   document.title = `${view.title} · ${instanceName}`;
   // Focus the view heading and announce it, so keyboard/SR users re-orient after
   // a navigation (or a mutation-triggered re-render) instead of losing focus.
@@ -9347,7 +9481,7 @@ function applyRailState() {
 function toggleRail() {
   const next = !railCollapsed();
   try { localStorage.setItem(RAIL_KEY, next ? '1' : '0'); } catch { /* private mode */ }
-  applyRailState();
+  runConsoleTransition(() => applyRailState());
   announce(next ? 'Sidebar collapsed' : 'Sidebar expanded');
 }
 function railToggleBtn() {
@@ -9390,11 +9524,20 @@ function syncThemeButton(btn) {
   btn.setAttribute('title', `Theme: ${THEME_META[cur].label}. Switch to ${THEME_META[next].label}.`);
 }
 function setTheme(name) {
-  document.documentElement.setAttribute('data-theme', name);
-  try { localStorage.setItem(THEME_KEY, name); } catch { /* private mode — session-only */ }
+  runConsoleTransition(() => {
+    document.documentElement.setAttribute('data-theme', name);
+    try { localStorage.setItem(THEME_KEY, name); } catch { /* private mode - session-only */ }
+    const btn = document.getElementById('theme-toggle');
+    if (btn) syncThemeButton(btn);
+    applyThemeChrome();
+  });
   const btn = document.getElementById('theme-toggle');
-  if (btn) syncThemeButton(btn);
-  applyThemeChrome();
+  if (btn && !consoleReducedMotion()) {
+    btn.querySelector('svg')?.animate?.(
+      [{ transform: 'rotate(-28deg) scale(0.86)' }, { transform: 'none' }],
+      { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+    );
+  }
 }
 function cycleTheme() {
   const next = THEMES[(THEMES.indexOf(activeTheme()) + 1) % THEMES.length];
