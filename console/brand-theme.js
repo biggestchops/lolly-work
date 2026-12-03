@@ -1,26 +1,234 @@
 // SPDX-License-Identifier: MPL-2.0
 // Shared DTCG theme and font mapping for the console and public landing page.
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const srgbToLin = (c) => {
+  const sign = c < 0 ? -1 : 1;
+  const a = Math.abs(c);
+  return sign * (a <= 0.04045 ? a / 12.92 : ((a + 0.055) / 1.055) ** 2.4);
+};
+const linToSrgb = (c) => {
+  const sign = c < 0 ? -1 : 1;
+  const a = Math.abs(c);
+  return sign * (a <= 0.0031308 ? 12.92 * a : 1.055 * (a ** (1 / 2.4)) - 0.055);
+};
+const toByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+
+function srgbToOklab({ r, g, b }) {
+  const rl = srgbToLin(r / 255), gl = srgbToLin(g / 255), bl = srgbToLin(b / 255);
+  const l = Math.cbrt(0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl);
+  const m = Math.cbrt(0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl);
+  const s = Math.cbrt(0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl);
+  return {
+    L: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  };
+}
+function oklabToSrgb(L, a, b, alpha = 1) {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+  const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+  const rl = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const gl = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+  return {
+    r: toByte(linToSrgb(clamp01(rl)) * 255),
+    g: toByte(linToSrgb(clamp01(gl)) * 255),
+    b: toByte(linToSrgb(clamp01(bl)) * 255),
+    a: alpha,
+  };
+}
+
+const NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+function parseAlpha(tok) {
+  if (tok === undefined) return 1;
+  if (tok === 'none') return 0;
+  if (tok.endsWith('%')) {
+    const n = tok.slice(0, -1);
+    return NUM_RE.test(n) ? clamp01(Number(n) / 100) : null;
+  }
+  return NUM_RE.test(tok) ? clamp01(Number(tok)) : null;
+}
+function parseScaled(tok, pctScale) {
+  if (tok === 'none') return 0;
+  if (tok.endsWith('%')) {
+    const n = tok.slice(0, -1);
+    return NUM_RE.test(n) ? (Number(n) / 100) * pctScale : null;
+  }
+  return NUM_RE.test(tok) ? Number(tok) : null;
+}
+function parseAngleDeg(tok) {
+  if (tok === 'none') return 0;
+  const m = tok.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i);
+  if (!m) return null;
+  const v = Number(m[1]);
+  const unit = (m[2] || 'deg').toLowerCase();
+  if (unit === 'rad') return (v * 180) / Math.PI;
+  if (unit === 'grad') return v * 0.9;
+  if (unit === 'turn') return v * 360;
+  return v;
+}
+function splitColorArgs(body) {
+  const slashParts = body.split('/');
+  if (slashParts.length > 2) return null;
+  const main = slashParts[0].trim().split(/\s+/).filter(Boolean);
+  const alphaTok = slashParts.length === 2 ? slashParts[1].trim() : undefined;
+  if (slashParts.length === 2 && (!alphaTok || /\s/.test(alphaTok))) return null;
+  return { main, alphaTok };
+}
+function parseCssColor4(input) {
+  const s = input.trim();
+  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (hex) {
+    const h = hex[1];
+    if (h.length <= 4) {
+      return {
+        r: parseInt(h[0] + h[0], 16), g: parseInt(h[1] + h[1], 16), b: parseInt(h[2] + h[2], 16),
+        a: h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1,
+      };
+    }
+    return {
+      r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16),
+      a: h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1,
+    };
+  }
+  const fn = s.match(/^([a-z-]+)\(([^()]+)\)$/i);
+  if (!fn) return null;
+  const name = fn[1].toLowerCase(), body = fn[2].trim();
+  if (name === 'rgb' || name === 'rgba') {
+    if (body.includes(',')) {
+      const parts = body.split(',').map((p) => p.trim());
+      if (parts.length !== 3 && parts.length !== 4) return null;
+      const r = parseScaled(parts[0], 255), g = parseScaled(parts[1], 255), b = parseScaled(parts[2], 255);
+      const a = parseAlpha(parts[3]);
+      if (r === null || g === null || b === null || a === null) return null;
+      return { r: toByte(r), g: toByte(g), b: toByte(b), a };
+    }
+    const args = splitColorArgs(body);
+    if (!args || args.main.length !== 3) return null;
+    const r = parseScaled(args.main[0], 255), g = parseScaled(args.main[1], 255), b = parseScaled(args.main[2], 255);
+    const a = parseAlpha(args.alphaTok);
+    if (r === null || g === null || b === null || a === null) return null;
+    return { r: toByte(r), g: toByte(g), b: toByte(b), a };
+  }
+  if (name === 'oklab') {
+    const args = splitColorArgs(body);
+    if (!args || args.main.length !== 3) return null;
+    const L = parseScaled(args.main[0], 1), a = parseScaled(args.main[1], 0.4), b = parseScaled(args.main[2], 0.4);
+    const alpha = parseAlpha(args.alphaTok);
+    if (L === null || a === null || b === null || alpha === null) return null;
+    return oklabToSrgb(clamp01(L), a, b, alpha);
+  }
+  if (name === 'oklch') {
+    const args = splitColorArgs(body);
+    if (!args || args.main.length !== 3) return null;
+    const L = parseScaled(args.main[0], 1), C = parseScaled(args.main[1], 0.4), H = parseAngleDeg(args.main[2]);
+    const alpha = parseAlpha(args.alphaTok);
+    if (L === null || C === null || H === null || alpha === null) return null;
+    const chroma = Math.max(0, C);
+    const rad = (H * Math.PI) / 180;
+    return oklabToSrgb(clamp01(L), chroma * Math.cos(rad), chroma * Math.sin(rad), alpha);
+  }
+  if (name === 'color') {
+    const args = splitColorArgs(body);
+    if (!args || args.main.length !== 4) return null;
+    const space = args.main[0].toLowerCase();
+    const c1 = parseScaled(args.main[1], 1), c2 = parseScaled(args.main[2], 1), c3 = parseScaled(args.main[3], 1);
+    const alpha = parseAlpha(args.alphaTok);
+    if (c1 === null || c2 === null || c3 === null || alpha === null) return null;
+    if (space === 'srgb') {
+      return { r: toByte(clamp01(c1) * 255), g: toByte(clamp01(c2) * 255), b: toByte(clamp01(c3) * 255), a: alpha };
+    }
+    if (space === 'srgb-linear') {
+      return {
+        r: toByte(linToSrgb(clamp01(c1)) * 255),
+        g: toByte(linToSrgb(clamp01(c2)) * 255),
+        b: toByte(linToSrgb(clamp01(c3)) * 255),
+        a: alpha,
+      };
+    }
+    if (space === 'display-p3') {
+      const rp = srgbToLin(c1), gp = srgbToLin(c2), bp = srgbToLin(c3);
+      const rl = 1.2249401762805588 * rp - 0.2249401762805588 * gp;
+      const gl = -0.0420569547096882 * rp + 1.0420569547096882 * gp;
+      const bl = -0.0196375545903344 * rp - 0.0786360455506323 * gp + 1.0982736001409667 * bp;
+      return {
+        r: toByte(linToSrgb(clamp01(rl)) * 255),
+        g: toByte(linToSrgb(clamp01(gl)) * 255),
+        b: toByte(linToSrgb(clamp01(bl)) * 255),
+        a: alpha,
+      };
+    }
+  }
+  return null;
+}
+
+let _colorCanvasCtx = null;
+function canvasReadbackColor(cssColor) {
+  if (typeof document === 'undefined') return null;
+  try {
+    if (!_colorCanvasCtx) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      _colorCanvasCtx = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!_colorCanvasCtx) return null;
+    _colorCanvasCtx.clearRect(0, 0, 1, 1);
+    _colorCanvasCtx.fillStyle = '#000000';
+    _colorCanvasCtx.fillStyle = cssColor;
+    _colorCanvasCtx.fillRect(0, 0, 1, 1);
+    const d = _colorCanvasCtx.getImageData(0, 0, 1, 1).data;
+    return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+  } catch {
+    return null;
+  }
+}
+
 function resolveCssColor(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return null;
+  const direct = parseCssColor4(raw);
+  if (direct) return direct;
+  if (typeof document === 'undefined' || !document.body) return null;
   const probe = document.createElement('span');
   probe.style.color = raw;
-  if (!probe.style.color) return null; // rejected outright — not a color string
+  if (!probe.style.color) return null; // rejected outright - not a color string
   document.body.append(probe);
   const computed = getComputedStyle(probe).color;
   probe.remove();
-  const m = computed.match(/rgba?\(([^)]+)\)/);
-  if (!m) return null;
-  const parts = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
-  if (parts.length < 3 || parts.slice(0, 3).some(Number.isNaN)) return null;
-  return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+  return parseCssColor4(computed) ?? canvasReadbackColor(computed);
 }
 function relativeLuminance({ r, g, b }) {
-  const lin = (c) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const lin = (c) => ((c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
   return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
 }
 function contrastRatio(a, b) {
   const [l1, l2] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x);
   return (l1 + 0.05) / (l2 + 0.05);
+}
+// Walk OKLCH lightness (holding hue and chroma) until the accent reads at >= floor
+// against `ground`. Keeps `rgb` untouched when it already clears `floor`.
+function walkAccentForText(rgb, ground, floor = 4.5) {
+  if (contrastRatio(rgb, ground) >= floor) return rgb;
+  const { L, a, b } = srgbToOklab(rgb);
+  const darken = relativeLuminance(ground) > 0.5;
+  let lo = darken ? 0 : L;
+  let hi = darken ? L : 1;
+  let best = darken ? { r: 0, g: 0, b: 0, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+  for (let i = 0; i < 18; i++) {
+    const mid = (lo + hi) / 2;
+    const candidate = oklabToSrgb(mid, a, b, 1);
+    if (contrastRatio(candidate, ground) >= floor) {
+      best = candidate;
+      if (darken) lo = mid;
+      else hi = mid;
+    } else if (darken) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return best;
 }
 function toHex({ r, g, b }) {
   return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
@@ -202,7 +410,7 @@ async function applyPackFonts(maps, fontUrlFor) {
 async function themeFromTokens(tokens, fontUrlFor) {
   for (const face of packFaces) document.fonts?.delete(face);
   packFaces.clear();
-  for (const property of ['--font-sans', '--font-mono', '--pack-accent-light', '--pack-on-accent-light', '--pack-accent-dark', '--pack-on-accent-dark', '--pack-plane-light', '--pack-surface-light', '--pack-plane-dark', '--pack-surface-dark']) {
+  for (const property of ['--font-sans', '--font-mono', '--pack-accent-light', '--pack-accent-text-light', '--pack-on-accent-light', '--pack-accent-dark', '--pack-accent-text-dark', '--pack-on-accent-dark', '--pack-plane-light', '--pack-surface-light', '--pack-plane-dark', '--pack-surface-dark']) {
     document.documentElement.style.removeProperty(property);
   }
   if (!tokens || typeof tokens !== 'object') return;
@@ -237,10 +445,12 @@ async function themeFromTokens(tokens, fontUrlFor) {
   const root = document.documentElement.style;
   if (okLight) {
     root.setProperty('--pack-accent-light', toHex(finalLight));
+    root.setProperty('--pack-accent-text-light', toHex(walkAccentForText(finalLight, NEUTRAL_PLANE.light, 4.5)));
     root.setProperty('--pack-on-accent-light', onAccentFor(finalLight));
   }
   if (okDark) {
     root.setProperty('--pack-accent-dark', toHex(finalDark));
+    root.setProperty('--pack-accent-text-dark', toHex(walkAccentForText(finalDark, NEUTRAL_PLANE.dark, 4.5)));
     root.setProperty('--pack-on-accent-dark', onAccentFor(finalDark));
   }
 
@@ -259,4 +469,4 @@ async function themeFromTokens(tokens, fontUrlFor) {
 }
 
 
-export { buildThemeMaps, themeFromTokens, resolveCssColor };
+export { buildThemeMaps, themeFromTokens, resolveCssColor, contrastRatio, walkAccentForText };

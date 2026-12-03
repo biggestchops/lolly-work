@@ -41,7 +41,7 @@ h3 {
   line-height: 1.3;
 }
 a {
-  color: var(--accent);
+  color: var(--accent-text);
   text-underline-offset: 0.2em;
 }
 button,
@@ -264,7 +264,7 @@ button:disabled {
   flex-shrink: 0;
 }
 .persona-role {
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 650;
   font-size: 0.875rem;
 }
