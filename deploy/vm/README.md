@@ -21,7 +21,7 @@ The diagram records that old topology, rather than the current Kubernetes releas
 
 ```
 browser -> https://lolly.ing -> Caddy (:443)
-   /api/(ca|penpot|mcp), /api/fetch-image -> https://lolly.tools (Cookie removed)
+   /api/(ca|penpot|mcp), /api/fetch-image, /api/fetch-file -> https://lolly.tools (Cookie removed)
    /live/*                            -> optional live-relay service
    control plane, /ws/collab/*         -> server:8787
    native app, fonts, models, sw.js    -> server:8787 -> /app/shell/current
