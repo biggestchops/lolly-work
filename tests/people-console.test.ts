@@ -617,8 +617,10 @@ test('account inspector animates interactive close in browsers, and skips animat
     const dialog = p.main.querySelector('dialog');
     dialog.querySelector('[aria-label="Close account"]').click();
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].frames[1].transform, expectedOut);
-    assert.equal(calls[0].opts.duration, 140);
+    const first = calls[0];
+    assert.ok(first);
+    assert.equal(first.frames[1]?.transform, expectedOut);
+    assert.equal(first.opts.duration, 140);
     assert.equal(dialog.classList.contains('is-closing'), true);
     assert.equal(p.w.document.documentElement.classList.contains('account-inspector-open'), false);
     finishAnim();
