@@ -46,7 +46,7 @@ const assertShellMode = (table, origin) => {
     assert.deepEqual(resolveRoute(table, path), { to: 'function', path }, `${path} must reach the function`);
   }
   assert.deepEqual(resolveRoute(table, '/catalog/tools/index.sig.json'), { to: 'function', path: '/catalog/tools/index.sig.json' });
-  for (const path of ['/', '/tools', '/brand', '/brand/horizontal.svg', '/t/qr-code', '/info/index.html', '/sw.js', '/api/ca/sign', '/api/penpot/x', '/api/mcp', '/api/fetch-image']) {
+  for (const path of ['/', '/tools', '/brand', '/brand/horizontal.svg', '/t/qr-code', '/info/index.html', '/sw.js', '/api/ca/sign', '/api/penpot/x', '/api/mcp', '/api/fetch-image', '/api/fetch-file']) {
     assert.deepEqual(resolveRoute(table, path), { to: 'proxy', url: `${origin}${path}` }, `${path} must go to the shell origin`);
   }
   // The instance's session cookie never leaves for the shell origin.

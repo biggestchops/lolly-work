@@ -217,7 +217,7 @@ With `LW_SHELL_ORIGIN` set, `scripts/build-vercel-fn.mjs` writes this table (gen
 
 | Order | Paths | Goes to |
 |---|---|---|
-| 1 | `/api/ca/*`, `/api/penpot/*`, `/api/mcp`, `/api/mcp/*`, `/api/fetch-image` | the shell origin, with the `Cookie` header removed. These are the OSS project's own functions, which the shell calls on its own origin; lolly-work registers nothing under them. `Authorization` is kept, because the Penpot proxy forwards it as the user's own Penpot token |
+| 1 | `/api/ca/*`, `/api/penpot/*`, `/api/mcp`, `/api/mcp/*`, `/api/fetch-image`, `/api/fetch-file` | the shell origin, with the `Cookie` header removed. These are the OSS project's own functions, which the shell calls on its own origin; lolly-work registers nothing under them. `Authorization` is kept, because the Penpot proxy forwards it as the user's own Penpot token |
 | 2 | everything that is not a function path, including `/`, the bare `/tools` gallery, the bare `/brand` page and the files beside it, `/t/*`, `/info/*`, `/_app/*` and `sw.js` | the shell origin, proxied, with the `Cookie` and `Authorization` headers removed. Function paths are `/api`, `/catalog`, `/render`, `/l`, `/admin`, `/scim`, `/healthz`, `/readyz`, `/metrics`, `/activate`, `/connect` and everything under them, plus `/tools/<anything>` |
 | 3 | everything else, which is exactly the function paths | this function, with the caller's path restored into `req.url` |
 
