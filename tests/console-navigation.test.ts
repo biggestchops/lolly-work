@@ -381,3 +381,113 @@ test('section tabs track the active button with a transform indicator and respec
     assert.equal(indicator.style.transform, 'translate3d(10px, 39px, 0) scaleX(80)');
   } finally { p.dom.window.close(); }
 });
+
+test('docs reader supports in-place anchors, indented list fences, zsh-safe copy, callouts, TOC, filter, pager, and darkShots gating', async () => {
+  const p = page();
+  try {
+    const copied: string[] = [];
+    Object.defineProperty(p.w.navigator, 'clipboard', {
+      value: { writeText: async (text: string) => { copied.push(text); } },
+      configurable: true,
+    });
+    const scrolled: unknown[] = [];
+    p.w.HTMLElement.prototype.scrollIntoView = function (opts: unknown) { scrolled.push(opts); };
+    p.w.matchMedia = () => ({ matches: false });
+
+    const markdown = `# Deploy guide
+
+Jump to [Step two](#step-two).
+
+**Warning: Check ports first**
+
+Open port 443 before starting.
+
+## Step one
+
+1. Run the command:
+
+   \`\`\`bash
+   # comment line that zsh rejects
+   $ curl --fail https://example.test/healthz
+   \`\`\`
+
+2. Verify the output.
+
+## Step two
+
+### Details
+
+3. Continue from three.
+
+![Light only](shots/light-only.svg)
+
+![Dual shot](shots/both.svg)
+`;
+    const index = {
+      darkShots: ['both.dark.svg'],
+      sections: [
+        {
+          id: 'operate',
+          title: 'Operate',
+          docs: [
+            { slug: 'intro', title: 'Intro', path: 'intro.md' },
+            { slug: 'deploy', title: 'Deploy guide', path: 'deploy.md' },
+            { slug: 'backup', title: 'Backups', path: 'backup.md' },
+          ],
+        },
+      ],
+    };
+    p.w.fetch = docsFetch(index, { intro: '# Intro\n\nHi.\n', deploy: markdown, backup: '# Backups\n\nSafe.\n' });
+    const main = p.w.document.getElementById('app');
+    await p.helpers.viewDocs(main, new p.w.URLSearchParams({ doc: 'deploy' }));
+
+    // True heading hierarchy (## -> h2, ### -> h3) and right-hand TOC.
+    assert.equal(main.querySelector('.doc-prose h2')?.textContent, 'Step one');
+    assert.equal(main.querySelector('.doc-prose h3')?.textContent, 'Details');
+    const tocLinks = [...main.querySelectorAll('.docs-toc-link')].map((a: any) => a.textContent);
+    assert.deepEqual(tocLinks, ['Step one', 'Step two', 'Details']);
+
+    // Same-page #anchor link smooth-scrolls in place without triggering hashchange.
+    let hashChanges = 0;
+    p.w.addEventListener('hashchange', () => { hashChanges += 1; });
+    const jump = main.querySelector('.doc-prose a[data-doc-jump="step-two"]');
+    assert.ok(jump, 'same-page #anchor renders as a real link');
+    jump.click();
+    assert.equal(hashChanges, 0, 'in-place jump uses replaceState instead of full route reload');
+    assert.equal(main.querySelector('[data-doc-anchor]')?.textContent, 'Step two');
+    assert.equal(scrolled.length, 1);
+
+    // Indented fenced code stays inside the list item and preserves <ol> structure + <ol start="3">.
+    const lists = [...main.querySelectorAll('.doc-prose ol')];
+    assert.equal(lists.length, 2);
+    assert.equal(lists[0].querySelectorAll(':scope > li').length, 2, 'indented fence does not split the ordered list');
+    assert.ok(lists[0].querySelector('li .doc-code pre code.lang-bash .sh-cmd'), 'shell code inside li is highlighted');
+    assert.equal(lists[1].getAttribute('start'), '3', 'ordered list starting at 3 keeps start="3"');
+
+    // zsh-safe copy strips comment lines and "$ " prompts.
+    const copyBtn = main.querySelector('.doc-code-copy');
+    assert.ok(copyBtn);
+    copyBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(copied, ['curl --fail https://example.test/healthz']);
+
+    // Callout block.
+    assert.ok(main.querySelector('.doc-callout.doc-callout--warning'));
+
+    // darkShots gating prevents 404 .dark.svg probes for light-only shots.
+    const figures = [...main.querySelectorAll('.doc-prose figure.shot')];
+    assert.equal(figures.length, 2);
+    assert.equal(figures[0].querySelectorAll('img').length, 1, 'light-only shot skips missing .dark.svg');
+    assert.equal(figures[1].querySelectorAll('img').length, 2, 'dual shot includes both variants');
+
+    // Sidebar filter, prev/next pager, and mobile switcher.
+    const filter = main.querySelector('.docs-filter');
+    filter.value = 'backup';
+    filter.dispatchEvent(new p.w.Event('input'));
+    const visibleLinks = [...main.querySelectorAll('.docs-nav .docs-link')].filter((a: any) => !a.hidden).map((a: any) => a.textContent);
+    assert.deepEqual(visibleLinks, ['Backups']);
+    assert.equal(main.querySelector('.docs-pager-prev .docs-pager-title')?.textContent, 'Intro');
+    assert.equal(main.querySelector('.docs-pager-next .docs-pager-title')?.textContent, 'Backups');
+    assert.ok(main.querySelector('.docs-switcher summary')?.textContent.includes('Deploy guide'));
+  } finally { p.dom.window.close(); }
+});

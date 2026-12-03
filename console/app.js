@@ -8529,6 +8529,7 @@ async function apiText(path) {
 let docPathToSlug = new Map();
 let docCurrentDir = '';
 let docCurrentSlug = '';
+let docDarkShots = null;
 
 function resolveDocPath(dir, href) {
   const out = [];
@@ -8540,13 +8541,23 @@ function resolveDocPath(dir, href) {
   return out.join('/');
 }
 
-// A markdown link → a DOM node. Cross-doc links ('catalog.md', 'audit.md#anchor')
-// become console routes; http(s) opens in a new tab; anything else, including a
-// .md this deployment does not publish, stays text rather than becoming a dead
-// link.
+function docHeadingSlug(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
+}
+
+// A markdown link to a DOM node. Same-page #anchor links smooth-scroll in place,
+// cross-doc links ('catalog.md', 'audit.md#anchor') become console routes,
+// http(s) opens in a new tab, and unpublished .md links stay plain text.
 function mdLink(label, href) {
   const kids = mdInline(label);
   if (/^https?:\/\//i.test(href)) return el('a', { href, target: '_blank', rel: 'noopener' }, ...kids);
+  if (/^#[a-z0-9][a-z0-9-]*$/i.test(href) && docCurrentSlug) {
+    const anchor = href.slice(1);
+    return el('a', {
+      href: `#/docs?doc=${docCurrentSlug}&anchor=${encodeURIComponent(anchor)}`,
+      'data-doc-jump': anchor,
+    }, ...kids);
+  }
   const rel = /^([^#\s]+\.md)(#.*)?$/.exec(href);
   const slug = rel ? docPathToSlug.get(resolveDocPath(docCurrentDir, rel[1])) : undefined;
   if (slug) return el('a', { href: `#/docs?doc=${slug}${rel[2] ? `&anchor=${encodeURIComponent(rel[2].slice(1))}` : ''}` }, ...kids);
@@ -8574,15 +8585,146 @@ function mdInline(text) {
 const mdRow = (cells, tag) => el('tr', {}, ...cells.map((c) => el(tag, tag === 'th' ? { scope: 'col' } : {}, ...mdInline(c))));
 const mdCells = (line) => line.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim());
 
-// A documentation screenshot → a figure carrying its own Content Credential.
+const SHELL_FENCE_LANGS = new Set(['bash', 'sh', 'shell', 'zsh']);
+
+// Strip comment-only lines and leading "$ " transcript prompts from shell
+// snippets so pasting into zsh never fails with "command not found: #".
+function shellCopyText(source) {
+  const lines = source.split('\n');
+  const hasPrompt = lines.some((l) => /^\s*\$\s+/.test(l));
+  const out = [];
+  for (const line of lines) {
+    if (/^\s*#/.test(line)) continue;
+    if (hasPrompt) {
+      if (/^\s*\$\s+/.test(line)) out.push(line.replace(/^\s*\$\s+/, ''));
+      else if (out.length && /\\\s*$/.test(out[out.length - 1])) out.push(line);
+      continue;
+    }
+    out.push(line);
+  }
+  const cleaned = out.join('\n').trim();
+  return cleaned || source;
+}
+
+// Lightweight, zero-dependency syntax highlighting built strictly as DOM nodes.
+function highlightShellLine(line) {
+  if (/^\s*#/.test(line)) return [el('span', { class: 'sh-com' }, line)];
+  const nodes = [];
+  let rest = line;
+  const prompt = /^(\s*\$\s+)/.exec(rest);
+  if (prompt) {
+    nodes.push(el('span', { class: 'sh-prompt' }, prompt[1]));
+    rest = rest.slice(prompt[1].length);
+  }
+  const re = /(#.*$)|("(?:\\.|[^"\\])*"|'[^']*')|(\$\{[^}\n]+\}|\$[A-Za-z_][A-Za-z0-9_]*)|(<[A-Za-z][\w.:-]*>)|(\s--?[A-Za-z0-9][\w.-]*)|(\\\s*$)/g;
+  let last = 0, m, firstWordDone = false;
+  const pushPlain = (chunk) => {
+    if (!chunk) return;
+    if (!firstWordDone) {
+      const cmd = /^(\s*)([A-Za-z0-9_./-]+)(.*)$/.exec(chunk);
+      if (cmd) {
+        if (cmd[1]) nodes.push(cmd[1]);
+        nodes.push(el('span', { class: 'sh-cmd' }, cmd[2]));
+        if (cmd[3]) nodes.push(cmd[3]);
+        firstWordDone = true;
+        return;
+      }
+    }
+    nodes.push(chunk);
+  };
+  while ((m = re.exec(rest)) !== null) {
+    if (m.index > last) pushPlain(rest.slice(last, m.index));
+    if (m[1]) nodes.push(el('span', { class: 'sh-com' }, m[1]));
+    else if (m[2]) nodes.push(el('span', { class: 'sh-str' }, m[2]));
+    else if (m[3]) nodes.push(el('span', { class: 'sh-var' }, m[3]));
+    else if (m[4]) nodes.push(el('span', { class: 'sh-ph' }, m[4]));
+    else if (m[5]) nodes.push(el('span', { class: 'sh-flag' }, m[5]));
+    else if (m[6]) nodes.push(el('span', { class: 'sh-cont' }, m[6]));
+    firstWordDone = true;
+    last = m.index + m[0].length;
+  }
+  if (last < rest.length) pushPlain(rest.slice(last));
+  return nodes;
+}
+
+function highlightJsonLine(line) {
+  if (/^\s*\/\//.test(line)) return [el('span', { class: 'sh-com' }, line)];
+  const nodes = [];
+  const re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null|-?\d+(?:\.\d+)?)\b|(\/\/.*$)/g;
+  let last = 0, m;
+  while ((m = re.exec(line)) !== null) {
+    if (m.index > last) nodes.push(line.slice(last, m.index));
+    if (m[1]) {
+      nodes.push(el('span', { class: m[2] ? 'sh-key' : 'sh-str' }, m[1]));
+      if (m[2]) nodes.push(m[2]);
+    } else if (m[3]) {
+      nodes.push(el('span', { class: 'sh-var' }, m[3]));
+    } else if (m[4]) {
+      nodes.push(el('span', { class: 'sh-com' }, m[4]));
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < line.length) nodes.push(line.slice(last));
+  return nodes;
+}
+
+function highlightYamlLine(line) {
+  if (/^\s*#/.test(line)) return [el('span', { class: 'sh-com' }, line)];
+  const kv = /^(\s*-?\s*)([A-Za-z0-9_.-]+)(\s*[:=])(.*)$/.exec(line);
+  if (!kv) return [line];
+  const nodes = [];
+  if (kv[1]) nodes.push(kv[1]);
+  nodes.push(el('span', { class: 'sh-key' }, kv[2]), kv[3]);
+  if (kv[4]) nodes.push(kv[4]);
+  return nodes;
+}
+
+function renderCodeNodes(source, lang) {
+  const norm = (lang || '').toLowerCase();
+  const isShell = SHELL_FENCE_LANGS.has(norm);
+  const isJson = norm === 'json' || norm === 'jsonc';
+  const isYaml = norm === 'yaml' || norm === 'yml' || norm === 'ini';
+  if (!isShell && !isJson && !isYaml) return [source];
+  const lines = source.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) out.push('\n');
+    const fn = isShell ? highlightShellLine : isJson ? highlightJsonLine : highlightYamlLine;
+    out.push(...fn(lines[i]));
+  }
+  return out;
+}
+
+function docCodeBlock(source, lang = '') {
+  const norm = (lang || '').toLowerCase();
+  const isShell = SHELL_FENCE_LANGS.has(norm);
+  const copyPayload = isShell ? shellCopyText(source) : source;
+  const copyBtn = el('button', {
+    type: 'button',
+    class: 'doc-code-copy',
+    'data-copy-mode': isShell ? 'shell' : 'exact',
+    'aria-label': isShell ? 'Copy commands' : 'Copy code',
+    onclick: async () => {
+      try {
+        await navigator.clipboard?.writeText(copyPayload);
+        copyBtn.textContent = 'Copied';
+        announce('Copied to clipboard');
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
+      } catch {
+        announce('Copy unavailable');
+      }
+    },
+  }, 'Copy');
+  const head = el('div', { class: 'doc-code-head' },
+    el('span', { class: 'doc-code-lang' }, norm || 'code'),
+    copyBtn);
+  const codeEl = el('code', norm ? { class: `lang-${norm}` } : {}, ...renderCodeNodes(source, norm));
+  return el('div', { class: `doc-code${isShell ? ' doc-code--shell' : ''}` }, head, el('pre', {}, codeEl));
+}
+
+// A documentation screenshot -> a figure carrying its own Content Credential.
 // Each shot under docs/shots/ is an engine-rendered VECTOR SVG signed with a real
-// C2PA credential (scripts/capture-console.ts). The credential line STATES what
-// the file's own manifest says — decoded server-side (GET …/cred), since this
-// air-gap console cannot decode C2PA itself — and never marks its own homework:
-// "Check it yourself" opens #/verify, which fetches these exact bytes and
-// verifies them on the reader's machine. A shot whose credential will not decode
-// gets the image and no line, rather than a line that implies more than the file
-// can back. Built with el() (no innerHTML) like everything else here.
+// C2PA credential (scripts/capture-console.ts).
 const IMPRINT_GLYPH = () => el('svg:svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', width: 13, height: 13 },
   el('path:svg', { d: 'M12 3l7 4v5c0 4-3 6.5-7 8-4-1.5-7-4-7-8V7z', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linejoin': 'round' }),
   el('path:svg', { d: 'M9 12l2 2 4-4', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
@@ -8598,17 +8740,18 @@ let shotCredSeq = 0;
 function shotFigure(alt, src) {
   const light = shotUrlFor(src);
   const darkFile = light.file.replace(/\.svg$/i, '.dark.svg');
+  const hasDark = /\.svg$/i.test(light.file) && (docDarkShots === null || docDarkShots.has(darkFile));
+  if (!hasDark) {
+    const img = el('img', { class: 'shot-img', src: light.url, alt, loading: 'lazy', decoding: 'async' });
+    const fig = el('figure', { class: 'shot' }, img);
+    addShotCred(fig, light.file, light.url, '');
+    return fig;
+  }
   const darkUrl = `/api/v1/docs/shots/${encodeURIComponent(darkFile)}`;
-  // Both theme variants ship; CSS shows the one matching the reader's theme (a
-  // dark shot in dark/brand, a light shot in light) — mirroring the brand-logo
-  // dual-image pattern. If a dark twin isn't present the dark img falls back to
-  // the light file, so dark mode is never a broken image.
   const imgL = el('img', { class: 'shot-img shot-img--light', src: light.url, alt, loading: 'lazy', decoding: 'async' });
   const imgD = el('img', { class: 'shot-img shot-img--dark', src: darkUrl, alt, loading: 'lazy', decoding: 'async' });
   imgD.addEventListener('error', () => { if (!imgD.dataset.fellBack) { imgD.dataset.fellBack = '1'; imgD.src = light.url; } });
   const fig = el('figure', { class: 'shot shot--dual' }, imgL, imgD);
-  // Each variant is separately signed and carries its OWN credential line, gated
-  // to its theme. Best-effort: no readable credential ⇒ just the image.
   addShotCred(fig, light.file, light.url, 'shot-cred--light');
   addShotCred(fig, darkFile, darkUrl, 'shot-cred--dark');
   return fig;
@@ -8654,26 +8797,40 @@ function shotCredLine(c, file, url, themeClass = '') {
   return wrap;
 }
 
-// Markdown → block nodes. Supported (all the docs use): ATX headings, fenced
-// code, pipe tables, bullet/ordered lists with indented continuations, block
-// quotes, horizontal rules, paragraphs. `skipTitle` drops the doc's own `# `
-// heading, because the view already renders the manifest title as its <h1>.
+// Markdown to block nodes. Supports ATX headings, fenced code (including
+// indented fences inside list items), pipe tables, bullet/ordered lists with
+// preserved start numbers, callouts, block quotes, horizontal rules, and shots.
 function mdToNodes(text, { skipTitle = true } = {}) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const nodes = [];
+  const usedIds = new Map();
+  const nextHeadingId = (raw) => {
+    const base = docHeadingSlug(raw.replace(/[`*_[\]()]/g, '')) || 'section';
+    const seen = usedIds.get(base) ?? 0;
+    usedIds.set(base, seen + 1);
+    return seen ? `${base}-${seen + 1}` : base;
+  };
   let para = [];
   let titleSeen = false;
   const flushPara = () => {
     if (para.length) nodes.push(el('p', {}, ...mdInline(para.join(' '))));
     para = [];
   };
+  const calloutKind = (line) => {
+    const m = /^\*\*(Note|Warning|Tip|Important|Caution):\s+(.+?)\*\*\s*$/.exec(line);
+    if (!m) return null;
+    const raw = m[1].toLowerCase();
+    const tone = raw === 'warning' || raw === 'caution' ? 'warning' : raw === 'tip' ? 'tip' : 'note';
+    return { tone, label: m[1], title: m[2] };
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^```/.test(line)) {
+    const fence = /^```([a-z0-9_-]*)/i.exec(line);
+    if (fence) {
       flushPara();
       const body = [];
       for (i++; i < lines.length && !/^```/.test(lines[i]); i++) body.push(lines[i]);
-      nodes.push(el('pre', {}, el('code', {}, body.join('\n'))));
+      nodes.push(docCodeBlock(body.join('\n'), fence[1]));
       continue;
     }
     const legacyAnchor = /^\s*<a id="([a-z0-9][a-z0-9-]*)"><\/a>\s*$/.exec(line);
@@ -8687,11 +8844,30 @@ function mdToNodes(text, { skipTitle = true } = {}) {
       flushPara();
       if (h[1].length === 1) {
         if (skipTitle && !titleSeen) { titleSeen = true; continue; }
-        nodes.push(el('h2', {}, ...mdInline(h[2])));
+        nodes.push(el('h2', { id: nextHeadingId(h[2]) }, ...mdInline(h[2])));
       } else {
-        nodes.push(el(`h${Math.min(h[1].length + 1, 4)}`, {}, ...mdInline(h[2])));
+        const level = Math.min(h[1].length, 4);
+        nodes.push(el(`h${level}`, { id: nextHeadingId(h[2]) }, ...mdInline(h[2])));
       }
       continue;
+    }
+    // Lowered callout block: **Note: ...** / **Warning: ...** followed by a body paragraph.
+    const callout = !para.length ? calloutKind(line.trim()) : null;
+    if (callout) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      const bodyLines = [];
+      while (j < lines.length && lines[j].trim() && !/^(#{1,4}\s|```|\s*\||\s*[-*]\s|\s*\d+\.\s|\s*>|\s*<a id=|\*\*)/.test(lines[j])) {
+        bodyLines.push(lines[j].trim());
+        j++;
+      }
+      if (bodyLines.length) {
+        nodes.push(el('aside', { class: `doc-callout doc-callout--${callout.tone}` },
+          el('p', { class: 'doc-callout-title' }, el('strong', {}, `${callout.label}: ${callout.title}`)),
+          el('p', { class: 'flush' }, ...mdInline(bodyLines.join(' ')))));
+        i = j - 1;
+        continue;
+      }
     }
     if (/^\s*\|/.test(line)) {
       flushPara();
@@ -8711,16 +8887,64 @@ function mdToNodes(text, { skipTitle = true } = {}) {
     if (li) {
       flushPara();
       const ordered = !/^[-*]$/.test(li[1]);
+      const startNum = ordered ? Number(li[1].slice(0, -1)) : 1;
       const items = [];
+      const flushItemText = (item) => {
+        if (item.text.length) {
+          item.blocks.push(item.blocks.length ? el('p', {}, ...mdInline(item.text.join(' '))) : mdInline(item.text.join(' ')));
+          item.text = [];
+        }
+      };
       for (; i < lines.length; i++) {
-        const m2 = /^\s*([-*]|\d+\.)\s+(.*)$/.exec(lines[i]);
-        if (m2) { items.push(m2[2]); continue; }
-        // An indented, non-empty line continues the previous item.
-        if (items.length && /^\s{2,}\S/.test(lines[i])) { items[items.length - 1] += ` ${lines[i].trim()}`; continue; }
+        const cur = lines[i];
+        const m2 = /^\s*([-*]|\d+\.)\s+(.*)$/.exec(cur);
+        if (m2 && (!/^[-*]$/.test(m2[1])) === ordered) {
+          items.push({ text: [m2[2]], blocks: [] });
+          continue;
+        }
+        // Indented fenced code block inside the current list item.
+        const indFence = /^(\s{2,})```([a-z0-9_-]*)/i.exec(cur);
+        if (items.length && indFence) {
+          const item = items[items.length - 1];
+          flushItemText(item);
+          const indent = indFence[1].length;
+          const body = [];
+          for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) {
+            body.push(lines[i].startsWith(' '.repeat(indent)) ? lines[i].slice(indent) : lines[i].replace(/^\s+/, ''));
+          }
+          item.blocks.push(docCodeBlock(body.join('\n'), indFence[2]));
+          continue;
+        }
+        // Blank line inside a loose list: continue if followed by an indented block or same-kind list item.
+        if (!cur.trim()) {
+          let look = i + 1;
+          while (look < lines.length && !lines[look].trim()) look++;
+          if (look < lines.length) {
+            const next = lines[look];
+            const nextLi = /^\s*([-*]|\d+\.)\s+(.*)$/.exec(next);
+            const sameKind = nextLi && (!/^[-*]$/.test(nextLi[1])) === ordered;
+            if (sameKind || /^\s{2,}\S/.test(next)) {
+              if (items.length && /^\s{2,}\S/.test(next) && !/^\s{2,}```/.test(next)) flushItemText(items[items.length - 1]);
+              i = look - 1;
+              continue;
+            }
+          }
+          break;
+        }
+        // Indented continuation line inside the current list item.
+        if (items.length && /^\s{2,}\S/.test(cur)) {
+          items[items.length - 1].text.push(cur.trim());
+          continue;
+        }
         break;
       }
       i--;
-      nodes.push(el(ordered ? 'ol' : 'ul', {}, ...items.map((t) => el('li', {}, ...mdInline(t)))));
+      const listAttrs = ordered && startNum !== 1 ? { start: String(startNum) } : {};
+      nodes.push(el(ordered ? 'ol' : 'ul', listAttrs, ...items.map((item) => {
+        flushItemText(item);
+        const flat = item.blocks.flat();
+        return el('li', {}, ...flat);
+      })));
       continue;
     }
     if (/^\s*>\s?/.test(line)) {
@@ -8732,11 +8956,6 @@ function mdToNodes(text, { skipTitle = true } = {}) {
       continue;
     }
     if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flushPara(); nodes.push(el('hr', {})); continue; }
-    // Plain illustrative images (docs/img/ — vendored third-party marks like
-    // the Rancher / k3s / Helm logos): a row of small logos, NO credential
-    // line — they are not screen captures and sit deliberately outside the
-    // signed-shots contract. One or more image refs alone on a line form one
-    // row, so `![Rancher](img/…) ![k3s](img/…)` reads as a logo strip.
     if (/^\s*(?:!\[[^\]]*\]\(img\/[^)\s]+\)\s*)+$/.test(line)) {
       flushPara();
       const row = el('div', { class: 'doc-logos' });
@@ -8746,9 +8965,6 @@ function mdToNodes(text, { skipTitle = true } = {}) {
       nodes.push(row);
       continue;
     }
-    // A screenshot on its own line → a figure with a credential line. Block, not
-    // inline (mdInline has no image case): the credential needs a positioned
-    // parent, which only a block figure gives.
     const shot = /^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$/.exec(line);
     if (shot) { flushPara(); nodes.push(shotFigure(shot[1], shot[2])); continue; }
     if (!line.trim()) { flushPara(); continue; }
@@ -8787,8 +9003,7 @@ function docTarget(flat, want, anchor) {
 }
 
 // The node an anchor lands on: a legacy <a id>, a heading, or a section title
-// the bundle generator lowered to a bold line of its own (a disclosure or a note
-// keeps its title that way, so links into one still reach it).
+// the bundle generator lowered to a bold line of its own.
 function docAnchorNode(prose, anchor) {
   const slugOf = (node) => node.textContent.toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
   // Lolly's docs build turns every run of other characters into one hyphen, so a link
@@ -8796,10 +9011,84 @@ function docAnchorNode(prose, anchor) {
   const lollySlugOf = (node) => node.textContent.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const names = (node) => slugOf(node) === anchor || lollySlugOf(node) === anchor;
   const marker = [...prose.querySelectorAll('[id]')].find(node => node.id === anchor);
-  if (marker) return marker.nextElementSibling ?? marker;
+  if (marker) {
+    return marker.tagName === 'SPAN' && marker.getAttribute('aria-hidden') === 'true'
+      ? (marker.nextElementSibling ?? marker)
+      : marker;
+  }
   return [...prose.querySelectorAll('h1,h2,h3,h4')].find(names)
     ?? [...prose.querySelectorAll('p')].find(node => node.childNodes.length === 1 && node.firstElementChild?.tagName === 'STRONG' && names(node))
     ?? null;
+}
+
+function jumpToDocAnchor(prose, anchor, slug) {
+  const target = docAnchorNode(prose, anchor);
+  if (!target) return false;
+  for (const prev of prose.querySelectorAll('[data-doc-anchor]')) prev.removeAttribute('data-doc-anchor');
+  target.setAttribute('data-doc-anchor', '');
+  const nextHash = `#/docs?doc=${slug}&anchor=${encodeURIComponent(anchor)}`;
+  try { history.replaceState(null, '', nextHash); } catch { /* ignore */ }
+  renderedRouteHash = nextHash;
+  target.setAttribute('tabindex', '-1');
+  target.focus?.({ preventScroll: true });
+  target.scrollIntoView?.({ behavior: consoleReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+  return true;
+}
+
+function buildDocsNav(sections, current, oss) {
+  const groupNodes = sections.map((s) => {
+    const links = (s.docs ?? []).map((d) => el('a', {
+      href: `#/docs?doc=${d.slug}`,
+      class: d.slug === current.slug ? 'docs-link is-current' : 'docs-link',
+      'aria-current': d.slug === current.slug ? 'page' : null,
+      'data-doc-title': `${d.title ?? d.slug} ${d.summary ?? ''} ${s.title ?? ''}`.toLowerCase(),
+    }, d.title ?? d.slug));
+    return {
+      links,
+      node: el('div', { class: 'docs-group' },
+        el('div', { class: 'docs-group-h' }, ...(s.icon && NAV_ICONS[s.icon] ? [navIcon(s.icon)] : []), s.title ?? ''),
+        ...links),
+    };
+  });
+  const empty = el('p', { class: 'docs-note docs-filter-empty', hidden: 'true' }, 'No matching guides.');
+  const filter = el('input', {
+    type: 'search',
+    class: 'docs-filter',
+    placeholder: 'Filter guides…',
+    'aria-label': 'Filter documentation',
+    oninput: (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      let shown = 0;
+      for (const g of groupNodes) {
+        let groupShown = 0;
+        for (const a of g.links) {
+          const hit = !q || a.dataset.docTitle.includes(q);
+          a.hidden = !hit;
+          if (hit) { groupShown++; shown++; }
+        }
+        g.node.hidden = groupShown === 0;
+      }
+      empty.hidden = shown > 0;
+    },
+    onkeydown: (e) => {
+      if (e.key === 'Escape' && filter.value) {
+        filter.value = '';
+        filter.dispatchEvent(new Event('input'));
+      }
+    },
+  });
+  return el('nav', { class: 'docs-nav', 'aria-label': 'Documentation' },
+    filter,
+    empty,
+    ...groupNodes.map((g) => g.node),
+    oss
+      ? el('div', { class: 'docs-group' },
+          el('div', { class: 'docs-group-h' }, 'Open source'),
+          el('a', { class: 'docs-link docs-link--out', href: oss.url, target: '_blank', rel: 'noopener' },
+            `${oss.label} →`),
+          oss.note ? el('p', { class: 'docs-note' }, oss.note) : null)
+      : null,
+  );
 }
 
 async function viewDocs(main, params) {
@@ -8810,55 +9099,110 @@ async function viewDocs(main, params) {
     main.replaceChildren(el('h1', {}, 'Docs'), el('p', { class: 'empty' }, 'This deployment ships no documentation.'));
     return;
   }
+  docDarkShots = Array.isArray(index.darkShots) ? new Set(index.darkShots) : null;
   const target = docTarget(flat, params?.get?.('doc'), params?.get?.('anchor'));
   if (target.aliased) {
     // Deep-linkable under the new name; replaceState fires no hashchange.
     try { history.replaceState(null, '', `#/docs?doc=${target.slug}${target.anchor ? `&anchor=${encodeURIComponent(target.anchor)}` : ''}`); } catch { /* ignore */ }
     renderedRouteHash = location.hash;
   }
-  const current = flat.find((d) => d.slug === target.slug) ?? flat[0];
-  // Rebuilt per view so a manifest change lands without a reload.
+  const currentIdx = Math.max(0, flat.findIndex((d) => d.slug === target.slug));
+  const current = flat[currentIdx] ?? flat[0];
   docPathToSlug = new Map(flat.map((d) => [d.path ?? `${d.slug}.md`, d.slug]));
   docCurrentSlug = current.slug;
   docCurrentDir = (current.path ?? '').includes('/') ? current.path.replace(/\/[^/]*$/, '') : '';
 
-  // Left rail: the manifest's own grouping, plus the open-source docs when a
-  // Lolly deployment is reachable from here (served shell or instance.appUrl).
-  const nav = el('nav', { class: 'docs-nav', 'aria-label': 'Documentation' },
-    ...sections.map((s) => el('div', { class: 'docs-group' },
-      // Per-topic icon (docs.json `icon`, an id from NAV_ICONS) — the same
-      // stroke set the main rail uses, so the docs nav speaks the console's
-      // own iconography rather than growing a second dialect.
-      el('div', { class: 'docs-group-h' }, ...(s.icon && NAV_ICONS[s.icon] ? [navIcon(s.icon)] : []), s.title ?? ''),
-      ...(s.docs ?? []).map((d) => el('a', {
-        href: `#/docs?doc=${d.slug}`,
-        class: d.slug === current.slug ? 'docs-link is-current' : 'docs-link',
-        'aria-current': d.slug === current.slug ? 'page' : null,
-      }, d.title ?? d.slug)))),
-    index.oss
-      ? el('div', { class: 'docs-group' },
-          el('div', { class: 'docs-group-h' }, 'Open source'),
-          el('a', { class: 'docs-link docs-link--out', href: index.oss.url, target: '_blank', rel: 'noopener' },
-            `${index.oss.label} →`),
-          index.oss.note ? el('p', { class: 'docs-note' }, index.oss.note) : null)
-      : null,
-  );
+  const nav = buildDocsNav(sections, current, index.oss);
+  const mobileSwitcher = el('details', { class: 'docs-switcher' },
+    el('summary', {}, el('span', { class: 'docs-switcher-kicker' }, 'Guides'), el('span', { class: 'docs-switcher-current' }, current.title ?? current.slug)),
+    el('div', { class: 'docs-switcher-list' },
+      ...sections.map((s) => el('div', { class: 'docs-group' },
+        el('div', { class: 'docs-group-h' }, s.title ?? ''),
+        ...(s.docs ?? []).map((d) => el('a', {
+          href: `#/docs?doc=${d.slug}`,
+          class: d.slug === current.slug ? 'docs-link is-current' : 'docs-link',
+          'aria-current': d.slug === current.slug ? 'page' : null,
+        }, d.title ?? d.slug))))));
 
   const prose = el('article', { class: 'doc-prose' }, el('p', { class: 'muted flush' }, 'Loading…'));
+  const tocHost = el('aside', { class: 'docs-toc', 'aria-label': 'On this page', hidden: 'true' });
+
+  // Intercept same-page #anchor links (inline links, path chooser, and TOC) so
+  // jumping within a guide scrolls in place without tearing down the view.
+  const handleSameDocJump = (ev) => {
+    const link = ev.target?.closest?.('a[href]');
+    if (!link || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button) return;
+    const href = link.getAttribute('href') || '';
+    if (!href.startsWith('#/docs?')) return;
+    const q = new URLSearchParams(href.slice('#/docs?'.length));
+    const anchor = q.get('anchor');
+    if (anchor && q.get('doc') === current.slug && jumpToDocAnchor(prose, anchor, current.slug)) {
+      ev.preventDefault();
+    }
+  };
+  prose.addEventListener('click', handleSameDocJump);
+  tocHost.addEventListener('click', handleSameDocJump);
+
+  const prevDoc = currentIdx > 0 ? flat[currentIdx - 1] : null;
+  const nextDoc = currentIdx < flat.length - 1 ? flat[currentIdx + 1] : null;
+  const pager = (prevDoc || nextDoc)
+    ? el('nav', { class: 'docs-pager', 'aria-label': 'Adjacent guides' },
+        prevDoc
+          ? el('a', { class: 'docs-pager-link docs-pager-prev', href: `#/docs?doc=${prevDoc.slug}` },
+              el('span', { class: 'docs-pager-dir' }, '← Previous'),
+              el('span', { class: 'docs-pager-title' }, prevDoc.title ?? prevDoc.slug))
+          : el('span', {}),
+        nextDoc
+          ? el('a', { class: 'docs-pager-link docs-pager-next', href: `#/docs?doc=${nextDoc.slug}` },
+              el('span', { class: 'docs-pager-dir' }, 'Next →'),
+              el('span', { class: 'docs-pager-title' }, nextDoc.title ?? nextDoc.slug))
+          : el('span', {}))
+    : null;
+
+  const articleWrap = el('div', { class: 'docs-article' },
+    el('header', { class: 'docs-header' },
+      el('h1', {}, current.title ?? current.slug),
+      current.summary ? el('p', { class: 'sub' }, current.summary) : null),
+    prose,
+    pager);
+
   main.replaceChildren(
-    el('h1', {}, current.title ?? current.slug),
-    current.summary ? el('p', { class: 'sub' }, current.summary) : null,
-    el('div', { class: 'docs-layout' }, nav, el('div', { class: 'card' }, prose)),
+    mobileSwitcher,
+    el('div', { class: 'docs-layout' }, nav, articleWrap, tocHost),
   );
   try {
     prose.replaceChildren(...mdToNodes(await apiText(`/api/v1/docs/${current.slug}`)));
     const heading = target.anchor ? docAnchorNode(prose, target.anchor) : null;
     if (heading) heading.setAttribute('data-doc-anchor', '');
+    // Populate sticky right-hand "On this page" TOC when the guide has >= 2 sections.
+    const tocHeadings = [...prose.querySelectorAll('h2[id], h3[id]')];
+    if (tocHeadings.length >= 2) {
+      const tocLinks = new Map();
+      const list = el('ul', { class: 'docs-toc-list' }, ...tocHeadings.map((hd) => {
+        const a = el('a', {
+          class: `docs-toc-link${hd.tagName === 'H3' ? ' is-sub' : ''}`,
+          href: `#/docs?doc=${current.slug}&anchor=${encodeURIComponent(hd.id)}`,
+          'data-doc-jump': hd.id,
+        }, hd.textContent.trim());
+        tocLinks.set(hd.id, a);
+        return el('li', {}, a);
+      }));
+      tocHost.replaceChildren(el('div', { class: 'docs-toc-title' }, 'On this page'), list);
+      tocHost.hidden = false;
+      if (typeof IntersectionObserver === 'function') {
+        const setActive = (id) => {
+          for (const [k, a] of tocLinks) a.classList.toggle('is-active', k === id);
+        };
+        const observer = new IntersectionObserver((entries) => {
+          const hit = entries.find((e) => e.isIntersecting);
+          if (hit?.target?.id) setActive(hit.target.id);
+        }, { rootMargin: '-72px 0px -70% 0px', threshold: 0 });
+        for (const hd of tocHeadings) observer.observe(hd);
+      }
+    }
   } catch (e) {
     prose.replaceChildren(el('p', { class: 'empty' }, `Couldn’t load this page: ${e.message}`));
   }
-  // A tapped-open credential line closes on Escape or an outside click — the pointer
-  // reveal (hover/focus) needs no JS, but a tap toggle does. Scoped to this view.
   const closeCreds = (ev) => {
     for (const w of document.querySelectorAll('.shot-cred[data-open]')) {
       if (ev.type === 'keydown' || !w.contains(ev.target)) {
@@ -8867,8 +9211,6 @@ async function viewDocs(main, params) {
       }
     }
   };
-  // Registered once for the page, not once per visit: this view has no teardown
-  // hook, so a per-visit pair stacked on every navigation back to Docs.
   if (!globalThis.__lwDocCredsBound) {
     globalThis.__lwDocCredsBound = true;
     document.addEventListener('click', closeCreds);

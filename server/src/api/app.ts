@@ -13200,6 +13200,17 @@ export function buildApp(deps: AppDeps): App {
   // (dev.enabled), otherwise only for a signed-in member. See the section header.
   const docsReadable = async (req: IncomingMessage): Promise<boolean> =>
     config.dev.enabled || Boolean(await memberOf(req));
+  let darkShotNames: string[] | null = null;
+  const loadDarkShotNames = async (): Promise<string[]> => {
+    if (darkShotNames) return darkShotNames;
+    try {
+      const files = await readdir(join(docsDir, 'shots'));
+      darkShotNames = files.filter((f) => /\.dark\.svg$/i.test(f)).sort();
+    } catch {
+      darkShotNames = [];
+    }
+    return darkShotNames;
+  };
   router.add('GET', '/api/v1/docs', async (req, res) => {
     if (!(await docsReadable(req))) return sendError(res, 401, 'UNAUTHORIZED', 'sign in first');
     const m = await loadDocsManifest();
@@ -13208,9 +13219,11 @@ export function buildApp(deps: AppDeps): App {
     // Older bundles retain their local-shell link when one is configured.
     const lolly = config.instance.appUrl ?? (config.instance.shellDir ? '' : null);
     const canonical = m.canonical === 'https://lolly.tools/info' ? m.canonical : null;
+    const darkShots = await loadDarkShotNames();
     sendJson(res, 200, {
       title: m.title ?? 'Documentation',
       sections: m.sections ?? [],
+      darkShots,
       ...(m.oss && (canonical !== null || lolly !== null)
         ? { oss: { label: m.oss.label ?? 'Open-source docs', url: canonical ?? `${lolly}${m.oss.path ?? '/info/'}`, note: m.oss.note ?? '' } }
         : {}),
