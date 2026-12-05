@@ -8400,6 +8400,35 @@ function renderPreview(data) {
       ['Contact', company.contact ? [company.contact.name, company.contact.email, company.contact.phone].filter(Boolean).join(', ') : '—'],
       ['Address', company.address ? company.address.split('\n').join(', ') : '—'], ['Currency', company.currency ?? '—'], ['Tax note', company.taxNote ?? '—'],
     ].map(([k, v]) => el('tr', {}, el('td', {}, k), el('td', {}, v))), { sortable: false }) : null) : null;
+  const fe = orgConfig.firstExperience;
+  const hiddenSet = new Set(preview.hiddenTools ?? []);
+  const describeChoice = (p) => !p || p.mode === 'user'
+    ? 'Let people choose'
+    : `${p.mode === 'locked' ? 'Locked' : 'Default'}: ${p.value}`;
+  const describeFeatured = (p, defaultLabel) => {
+    if (!p || p.mode === 'pack' || p.mode === 'default') return defaultLabel;
+    if (p.mode === 'none') return 'Hidden';
+    const items = p.items ?? [];
+    const visible = items.filter((id) => !hiddenSet.has(id));
+    const withheld = items.filter((id) => hiddenSet.has(id));
+    const main = visible.length ? visible.join(', ') : 'none visible to these groups';
+    return withheld.length ? `Custom: ${main} (${withheld.join(', ')} hidden from these groups)` : `Custom: ${main}`;
+  };
+  const describeWelcome = (w) => {
+    if (!w || w.mode === 'default') return 'Default welcome';
+    if (w.mode === 'none') return 'Hidden';
+    return `Custom: "${w.title}"${w.ctaLabel ? ` (${w.ctaLabel})` : ''}`;
+  };
+  const firstUseCard = fe ? el('div', { class: 'card stack' },
+    el('h2', {}, 'First-use experience'),
+    el('p', { class: 'sub' }, 'How Lolly opens before someone builds their own favourites, after filtering featured items through these groups’ tool visibility.'),
+    dataTable(['Setting', 'Effective for these groups'], [
+      ['Theme', describeChoice(fe.theme)],
+      ['Starting view', describeChoice(fe.defaultView)],
+      ['Featured tools', describeFeatured(fe.featuredTools, 'Curated pack defaults')],
+      ['Featured utilities', describeFeatured(fe.featuredUtilities, 'Default starter utilities')],
+      ['Welcome notice', describeWelcome(fe.welcome)],
+    ].map(([k, v]) => el('tr', {}, el('td', {}, k), el('td', {}, v))), { sortable: false })) : null;
   return el('div', {},
     el('div', { class: 'card stack' },
       el('h2', {}, `As ${heading}`),
@@ -8411,6 +8440,7 @@ function renderPreview(data) {
       preview.templatesOnly?.length ? el('p', {}, el('span', { class: 'status review' }, 'Templates only'), ' ',
         preview.templatesOnly.map((o) => `${o.toolName}, only through its published templates, set by ${o.setBy.join(' and ')}`).join('. ') + '.') : null,
       el('p', { class: 'sub' }, `${orgConfig.inboxUnread} unread inbox message${orgConfig.inboxUnread === 1 ? '' : 's'} would target this group.`)),
+    firstUseCard,
     partnerCard,
     templatesCard,
     assetCard,
