@@ -23,7 +23,7 @@ import { Socket } from 'node:net';
 import { readJson, sendError, sendJson, type createRouter } from '../api/router.ts';
 import { agentClientInfo } from '../agents/client-info.ts';
 import { ResponseCapture } from '../agents/project-requests.ts';
-import { mcpProtocolVersions } from '../agents/routes.ts';
+import { mcpProtocolVersions } from '../agents/protocol.ts';
 import { scopesAllowRoute } from '../iam/token-scopes.ts';
 import { markInnerDispatch, type TokenLimitRefusal } from '../iam/token-limits.ts';
 import { INTENTS_RESOLVE_PATH } from './intents.ts';

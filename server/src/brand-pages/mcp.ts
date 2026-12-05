@@ -13,7 +13,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJson, sendError, sendJson, type createRouter, type RouteCtx } from '../api/router.ts';
-import { mcpProtocolVersions } from '../agents/routes.ts';
+import { mcpProtocolVersions } from '../agents/protocol.ts';
 import { servedType, type BrandPageFile } from './manifest.ts';
 import type { BrandPageRevision, BrandPageRevisionSummary } from './types.ts';
 

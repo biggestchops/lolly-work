@@ -41,7 +41,8 @@ export interface Dependencies {
   /** An administrator's instance switch (policy/feature-flags.ts), resolved now. */
   flagOn(id: string): Promise<boolean>;
 }
-export const mcpProtocolVersions = new Set(['2025-03-26', '2025-06-18', '2025-11-25']);
+import { mcpProtocolVersions } from './protocol.ts';
+export { mcpProtocolVersions };
 const versions = mcpProtocolVersions;
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const safeRecord = (r: DocumentAgentRecord, rooms?: AgentRoomBridge) => ({ id: r.id, userId: r.userId, sessionId: r.sessionId, label: r.label, role: r.role,
