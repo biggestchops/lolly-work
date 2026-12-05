@@ -56,10 +56,12 @@ test('routes kept from an agent, and the routes behind each switch', () => {
   // A bearer that would outlive the invitation never reaches the agent.
   assert.deepEqual(withholdCredentials({ jobId: 'j1', resultToken: 'lwj_abc', nested: [{ secret: 's', name: 'kept' }], tokens: [{ id: 't1', label: 'Script' }],
     resultUrl: '/api/v1/jobs/j1/result?token=lwj_abc&page=2', download: 'https://files.example/x?X-Amz-Signature=abc&ok=1', plain: 'a?b',
-    link: '/l/invite/eyJhbGciOi.signed', guest: 'https://work.example/l/abc?s=SIGNED&v=1', note: `key lwa_${'a'.repeat(43)} pasted here` }),
+    link: '/l/invite/eyJhbGciOi.signed', guest: 'https://work.example/l/abc?s=SIGNED&v=1', note: `key lwa_${'a'.repeat(43)} pasted here`,
+    escaped: '/l/abc?%73=SIGNED', long: `${'x'.repeat(5000)} /l/abc?s=SIGNED` }),
   { jobId: 'j1', resultToken: WITHHELD, nested: [{ secret: WITHHELD, name: 'kept' }], tokens: [{ id: 't1', label: 'Script' }],
     resultUrl: '/api/v1/jobs/j1/result?token=withheld&page=2', download: 'https://files.example/x?X-Amz-Signature=withheld&ok=1', plain: 'a?b',
-    link: WITHHELD, guest: 'https://work.example/l/abc?s=withheld&v=1', note: WITHHELD });
+    link: WITHHELD, guest: 'https://work.example/l/abc?s=withheld&v=1', note: WITHHELD,
+    escaped: '/l/abc?%73=withheld', long: `${'x'.repeat(5000)} /l/abc?s=withheld` });
 
   // The tool list is closed: every tool is bound to one route, none to a route kept from agents,
   // and only delivery sits behind a switch.
@@ -137,10 +139,10 @@ async function exercise(store: Store) {
 
     // A fixed list of tools. None takes an address; delivery waits for its switch; a viewer only reads.
     const tools = await toolsOf(a);
-    for (const name of ['read_profile', 'list_projects', 'list_project_sessions', 'read_session', 'list_tools', 'describe_tool', 'validate', 'search_assets', 'request_approval']) assert.ok(tools.includes(name), name);
-    for (const name of ['call_api', 'list_api', 'deliver_render']) assert.equal(tools.includes(name), false, name);
+    for (const name of ['read_profile', 'list_projects', 'list_project_sessions', 'read_session', 'list_tools', 'describe_tool', 'validate', 'search_assets']) assert.ok(tools.includes(name), name);
+    for (const name of ['call_api', 'list_api', 'deliver_render', 'request_approval', 'get_approval', 'withdraw_approval']) assert.equal(tools.includes(name), false, name);
     const viewerTools = await toolsOf(readOnly);
-    assert.ok(viewerTools.includes('list_projects')); assert.equal(viewerTools.includes('request_approval'), false);
+    assert.ok(viewerTools.includes('list_projects')); assert.ok(viewerTools.includes('validate'), 'a check that changes nothing is a read');
     assert.deepEqual(await toolsOf(boss), tools, 'an administrator’s agent is offered the same reviewed tools');
 
     const profile = await value(a, 'read_profile'); assert.ok(Object.keys(profile).length > 0);
@@ -159,7 +161,7 @@ async function exercise(store: Store) {
     assert.equal((await call(a, 'call_api', { method: 'POST', path: '/api/v1/tokens' })).error?.message, 'Unknown tool');
 
     // A viewer invitation does not write, and delivery waits for an administrator.
-    assert.equal((await refused(readOnly, 'request_approval', { renderId: 'r1' })).code, 'READ_ONLY');
+    assert.equal((await refused(readOnly, 'render_tool', { toolId: 'design' })).code, 'READ_ONLY');
     assert.match((await refused(a, 'deliver_render', { renderId: 'r1', destinationId: 'd1' })).message, /administrator has not allowed/);
 
     // The audit trail names the agent, the person and the tool, and holds no argument.

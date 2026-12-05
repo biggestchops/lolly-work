@@ -53,11 +53,14 @@ export async function agentStanding(store: Store, record: DocumentAgentRecord) {
  * the person would reach, with the person's current role, groups and grants.
  */
 export async function accountAgentStanding(store: Store, record: AccountAgentRecord) {
-  const current = await store.getAccountAgent(record.id);
+  // The invitation and its inviter are the last things read, together, and nothing is
+  // awaited between that read and the answer: a revocation, an expiry or a disabled
+  // account that is already stored when the answer is made is seen.
+  const grants = await store.listGrants();
+  const [current, creator] = await Promise.all([store.getAccountAgent(record.id), store.getUser(record.createdBy)]);
   if (!current || current.revokedAt || !Number.isFinite(Date.parse(current.expiresAt)) || Date.parse(current.expiresAt) <= Date.now()) return null;
-  const creator = await store.getUser(current.createdBy);
-  if (!creator || creator.disabledAt || current.userId !== current.createdBy) return null;
-  return { record: current, creator, mayEdit: current.role === 'editor', grants: await store.listGrants() };
+  if (!creator || creator.disabledAt || current.userId !== current.createdBy || current.createdBy !== record.createdBy) return null;
+  return { record: current, creator, mayEdit: current.role === 'editor', grants };
 }
 
 export async function resolveAgent(store: Store, authorization: string | undefined) {
