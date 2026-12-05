@@ -30,6 +30,7 @@ import type { CredentialRow } from '../catalog/credentials.ts';
 import type { InstanceAssetRecord } from '../catalog/instance-assets.ts';
 import type { AssetMetaRecord, CatalogFieldDef } from '../catalog/asset-meta.ts';
 import type { CatalogTagRule } from '../catalog/tag-rules.ts';
+import type { FirstExperiencePolicy } from '../policy/first-experience.ts';
 import { sortCollections, type CollectionRecord } from '../catalog/collections.ts';
 import { sortProgrammes, withPartnerMarker, type ProgrammeRecord } from '../programmes/types.ts';
 import type { CompanyRecord, MembershipRecord } from '../programmes/people.ts';
@@ -2355,6 +2356,20 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
     },
     async deleteCatalogTagRule(scope) {
       await pool.query('delete from catalog_tag_rules where scope = $1', [scope]);
+    },
+    async getFirstExperience() {
+      const { rows } = await pool.query('select policy from first_experience_policy where scope = $1', ['*']);
+      return rows[0] ? (rows[0].policy as FirstExperiencePolicy) : null;
+    },
+    async putFirstExperience(policy) {
+      await pool.query(
+        `insert into first_experience_policy (scope, policy, updated_at) values ('*', $1::jsonb, now())
+         on conflict (scope) do update set policy = excluded.policy, updated_at = now()`,
+        [JSON.stringify(policy)],
+      );
+    },
+    async deleteFirstExperience() {
+      await pool.query('delete from first_experience_policy where scope = $1', ['*']);
     },
     async getAssetMeta(assetId) {
       const { rows } = await pool.query('select record from catalog_asset_meta where asset_id = $1', [assetId]);

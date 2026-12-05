@@ -23,6 +23,7 @@ import type { ConfigDeliveryDestination, DeliveryDestinationDescriptor } from '.
 import { invitePolicyForClient, mayInviteNewPeople, resolveInvitePolicy } from './invites.ts';
 import type { ProjectMemberRole } from '../store/types.ts';
 import { resolveSharingPolicy, type InstanceShareRole } from './sharing.ts';
+import { projectFirstExperience, type FirstExperiencePolicy, type OrgFirstExperience } from './first-experience.ts';
 import { isProgrammeScoped } from '../programmes/types.ts';
 
 /** Actions whose yes/no the shell needs to render honest controls (e.g. the
@@ -86,6 +87,10 @@ export interface OrgConfigPayload {
    *  keeps its own default. Deployment-scoped, the same for every caller. */
   home?: 'tools' | 'projects';
   homeUrl?: string;
+  /** First-use experience settings (featured tools/utilities before first favourite,
+   *  starting or locked theme/view, and welcome notice). Omitted when all settings
+   *  are at built-in defaults. */
+  firstExperience?: OrgFirstExperience;
   session: {
     sub: string;
     email: string;
@@ -266,7 +271,7 @@ export function policyVersionOf(
   deployment?: {
     invites: unknown; guestLinks: boolean; sharing?: unknown; liveCollab?: false; projectFiles?: true; home?: 'tools' | 'projects'; homeUrl?: string;
     passwordSignIn?: true; projectRequests?: false; brandPages?: { maxBundleBytes: number; maxFileBytes: number; approval: boolean };
-    brandEdits?: { approval: boolean };
+    brandEdits?: { approval: boolean }; firstExperience?: OrgFirstExperience;
   },
 ): string {
   const doc = {
@@ -396,6 +401,8 @@ export function assembleOrgConfig(opts: {
   /** Published rules tools the caller's feed carries (plans/82 M3): listed for
    *  them whatever the tool grants say, since a grant never names one. */
   publishedTools?: ReadonlySet<string>;
+  /** Admin-configured first-use experience policy. */
+  firstExperience?: FirstExperiencePolicy | null;
   inboxUnread: number;
 }): OrgConfigPayload {
   const { config, user, overlays, inboxUnread } = opts;
@@ -528,11 +535,17 @@ export function assembleOrgConfig(opts: {
   // Bit and block read the same way: a shell offers publishing only when both hold.
   can['brand.page.publish'] = brandPages.enabled && !!can['brand.page.publish'];
   can['brand.edit'] = !!opts.brandEdits && !!can['brand.edit'];
+  const firstExperience = projectFirstExperience(
+    opts.firstExperience,
+    (id) => !!opts.publishedTools?.has(id) || toolVisibleWithGrants(overlays.get(id), id, principal, grants),
+    { programmeScoped },
+  );
   return {
     ai: resolveAiPolicy(config.policy.ai, flagGovernance),
     instance: { name: config.instance.name },
     ...(config.instance.homeView ? { home: config.instance.homeView } : {}),
     ...(config.instance.homeUrl ? { homeUrl: config.instance.homeUrl } : {}),
+    ...(firstExperience ? { firstExperience } : {}),
     session: {
       sub: user.sub,
       email: user.email,
@@ -612,6 +625,7 @@ export function assembleOrgConfig(opts: {
         // sign-in, or with project requests on, keep their version.
         ...(passwordSignInOn(config) ? { passwordSignIn: true as const } : {}),
         ...(projectRequests ? {} : { projectRequests: false as const }),
+        ...(firstExperience ? { firstExperience } : {}),
       },
     ),
   };

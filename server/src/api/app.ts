@@ -240,6 +240,7 @@ import { identitySettingsHash } from '../setup/configuration.ts';
 import { loadEngine } from '../render/contract.ts';
 import type { AuditFilter } from '../audit/filter.ts';
 import { flagGovernanceCatalog, hasFlagOpinion, normalizeFlagGovernance } from '../policy/feature-flags.ts';
+import { BUILTIN_UTILITY_VIEWS, DEFAULT_FIRST_EXPERIENCE, hasFirstExperienceOpinion, normalizeFirstExperience } from '../policy/first-experience.ts';
 import { createOfrepResolver } from '../policy/ofrep.ts';
 import { validatePublish, factsFor } from '../injectables/registry.ts';
 import { KIND_HANDLERS } from '../injectables/kinds.ts';
@@ -3128,6 +3129,7 @@ export function buildApp(deps: AppDeps): App {
     // `mayReceiveNotices` now (plan 76 M4).
     const unread = (await inboxMessages(subject, grants, client)).length + (await accessibleNotices({ store, config }, subject, { grants })).length;
     const flagGovernance = await store.listFlagGovernance();
+    const firstExperience = await store.getFirstExperience();
     const injectables = new Map((await store.listInjectables()).map((r) => [r.id, r]));
     const toolInputs = new Map<string, Array<{ id: string }> | null>();
     for (const toolId of overlays.keys()) {
@@ -3135,7 +3137,7 @@ export function buildApp(deps: AppDeps): App {
       toolInputs.set(toolId, publishedTools.has(toolId) ? null : await readToolInputs(config.instance.pack, toolId));
     }
     const flagServiceMap = flagServiceAnswers ? await flagServiceAnswers : undefined;
-    return assembleOrgConfig({ config, user: subject, overlays, grants, toolInputs, flagGovernance, ...(partner ? { partner } : {}), ...(toolStarts.size ? { toolStarts } : {}),
+    return assembleOrgConfig({ config, user: subject, overlays, grants, toolInputs, flagGovernance, ...(firstExperience ? { firstExperience } : {}), ...(partner ? { partner } : {}), ...(toolStarts.size ? { toolStarts } : {}),
       ...(publishedTools.size ? { publishedTools } : {}), brandEdits: brandEditsCapability(brandSnapshot, brand.mutable), approvalRecording: approvalArtifactPolicy(config).recordInCredentials && !await approvalRecorder.unavailable(), ...(flagServiceMap ? { flagService: flagServiceMap } : {}), injectables, render: renderCaps, inboxUnread: unread, ...(deps.liveCollab === false ? { liveCollab: false } : {}), projectFiles: projectFilesEnabled(config, store) });
   };
 
@@ -10316,6 +10318,74 @@ export function buildApp(deps: AppDeps): App {
       after: hasFlagOpinion(rec) ? rec : null,
     });
     sendJson(res, 200, await flagCatalogWire());
+  });
+
+  // ── first-use experience governance ──────────────────────────────────────
+  // Admin customisation for what new visitors see before setting their own
+  // favourites or preferences: featured tools, featured utilities, theme
+  // default/lock, starting view default/lock, and welcome notice.
+  const firstExperienceWire = async () => {
+    const stored = await store.getFirstExperience();
+    const policy = stored ?? structuredClone(DEFAULT_FIRST_EXPERIENCE);
+    const catalogTools: Array<{ id: string; name: string; category: string; description: string; packFeaturedOrder?: number }> = [];
+    const utilityTools: Array<{ id: string; name: string; kind: 'tool'; description: string }> = [];
+    try {
+      const rawIndex = JSON.parse(await readFile(join(config.instance.pack, 'catalog', 'tools', 'index.json'), 'utf8')) as {
+        tools?: Array<{ id?: unknown; name?: unknown; category?: unknown; description?: unknown; featured?: { order?: unknown } }>;
+      };
+      for (const entry of rawIndex.tools ?? []) {
+        if (typeof entry?.id !== 'string' || !entry.id) continue;
+        const id = entry.id.toLowerCase();
+        const name = typeof entry.name === 'string' && entry.name ? entry.name : id;
+        const category = typeof entry.category === 'string' ? entry.category : '';
+        const description = typeof entry.description === 'string' ? entry.description : '';
+        const order = typeof entry.featured?.order === 'number' && Number.isFinite(entry.featured.order) ? entry.featured.order : undefined;
+        if (category === 'utility') {
+          utilityTools.push({ id, name, kind: 'tool', description });
+        } else {
+          catalogTools.push({ id, name, category, description, ...(order !== undefined ? { packFeaturedOrder: order } : {}) });
+        }
+      }
+    } catch { /* pack index unreadable in unit fixtures: callers still type slugs directly */ }
+    catalogTools.sort((a, b) => a.name.localeCompare(b.name));
+    utilityTools.sort((a, b) => a.name.localeCompare(b.name));
+    const utilityItems = [
+      ...BUILTIN_UTILITY_VIEWS.map((v) => ({ id: v.id, name: v.name, kind: 'view' as const, description: v.description })),
+      ...utilityTools,
+    ];
+    return {
+      policy,
+      catalogTools,
+      utilityItems,
+      instanceHomeView: config.instance.homeView ?? null,
+    };
+  };
+
+  router.add('GET', '/api/v1/policy/first-experience', async (req, res) => {
+    if (!(await requireAction(req, res, 'policy.edit'))) return;
+    sendJson(res, 200, await firstExperienceWire(), { 'cache-control': 'no-store' });
+  });
+
+  router.add('PUT', '/api/v1/policy/first-experience', async (req, res) => {
+    const user = await requireAction(req, res, 'policy.edit');
+    if (!user) return;
+    const body = await readJson(req);
+    const now = new Date().toISOString();
+    const parsed = normalizeFirstExperience(body, { updatedAt: now, updatedBy: `user:${user.id}` });
+    if (!parsed.ok) {
+      return sendError(res, 400, 'INVALID_INPUT', parsed.reason, { field: parsed.field });
+    }
+    const before = await store.getFirstExperience();
+    if (hasFirstExperienceOpinion(parsed.policy)) {
+      await store.putFirstExperience(parsed.policy);
+    } else {
+      await store.deleteFirstExperience();
+    }
+    await audit(`user:${user.id}`, 'policy.first-experience.edit', 'policy:first-experience', {
+      before: before ?? null,
+      after: hasFirstExperienceOpinion(parsed.policy) ? parsed.policy : null,
+    });
+    sendJson(res, 200, await firstExperienceWire(), { 'cache-control': 'no-store' });
   });
 
   // ── injectables (plans/19) - the governed rail that injects tools / flags /

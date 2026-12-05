@@ -19,6 +19,7 @@ import { normalizeChain, type Chain } from '../approvals/engine.ts';
 import { normalizeFlagGovernance, isGovernableFlag, hasFlagOpinion, type FlagDefault, type FlagGovernance, type FlagGroupRule, type FlagVisibility } from './feature-flags.ts';
 import { normalizeCatalogField, type CatalogFieldDef } from '../catalog/asset-meta.ts';
 import { normalizeHiddenTags, validTagScope } from '../catalog/tag-rules.ts';
+import { firstExperienceExport, hasFirstExperienceOpinion, normalizeFirstExperience, type FirstExperienceExport } from './first-experience.ts';
 import { PROVIDER_KINDS, type ProviderKind, type ProviderMapping, type ProviderExposure, type ProviderSyncConfig } from '../catalog/providers/types.ts';
 
 export const CONFIG_DOC_KIND = 'lolly-work/config';
@@ -72,6 +73,10 @@ export interface ConfigDocument {
    *  `provider:<id>`). Optional, and omitted when an instance hides nothing,
    *  so a document exported before this key existed still hashes the same. */
   tagRules?: TagRuleExport[];
+  /** First-use experience settings (featured tools/utilities, theme, starting view,
+   *  welcome notice). Omitted when all settings are at built-in defaults so earlier
+   *  exported documents keep their exact canonical hash. */
+  firstExperience?: FirstExperienceExport;
 }
 
 /** A hidden-tag rule minus its runtime stamps (who changed it, when). */
@@ -126,9 +131,12 @@ export async function buildConfigDocument(store: Store): Promise<ConfigDocument>
     .filter((p) => p.managedBy === 'db')
     .map((p) => ({ id: p.id, kind: p.kind, label: p.label, options: p.options, mapping: p.mapping, exposure: p.exposure, sync: p.sync }))
     .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const firstExperience = firstExperienceExport(await store.getFirstExperience());
   return {
     kind: CONFIG_DOC_KIND, version: CONFIG_DOC_VERSION, exportedAt: new Date().toISOString(),
-    grants, overlays, chains, providers, featureFlags, catalogFields, ...(tagRules.length ? { tagRules } : {}),
+    grants, overlays, chains, providers, featureFlags, catalogFields,
+    ...(tagRules.length ? { tagRules } : {}),
+    ...(firstExperience ? { firstExperience } : {}),
   };
 }
 
@@ -247,10 +255,18 @@ export function validateConfigDocument(raw: unknown): { doc: ConfigDocument } | 
     }
   });
 
+  let firstExperience: FirstExperienceExport | undefined;
+  if (raw.firstExperience !== undefined) {
+    const parsed = normalizeFirstExperience(raw.firstExperience);
+    if (!parsed.ok) errors.push(`firstExperience (${parsed.field}): ${parsed.reason}`);
+    else firstExperience = firstExperienceExport(parsed.policy);
+  }
+
   if (errors.length) return { errors };
   return { doc: {
     kind: CONFIG_DOC_KIND, version: CONFIG_DOC_VERSION, grants, overlays, chains, providers, featureFlags, catalogFields,
     ...(tagRules.length ? { tagRules } : {}),
+    ...(firstExperience ? { firstExperience } : {}),
   } };
 }
 
@@ -265,6 +281,7 @@ export interface ConfigDiff {
   featureFlags: CategoryDiff<FlagExport>;
   catalogFields: CategoryDiff<CatalogFieldDef>;
   tagRules: CategoryDiff<TagRuleExport>;
+  firstExperience?: CategoryDiff<FirstExperienceExport>;
   conflicts: string[];
 }
 
@@ -295,6 +312,13 @@ export function diffConfigDocument(current: ConfigDocument, incoming: ConfigDocu
     featureFlags: keyedDiff(current.featureFlags, incoming.featureFlags, (f) => f.id, false, opts.prune),
     catalogFields: keyedDiff(current.catalogFields, incoming.catalogFields, (f) => f.id, false, opts.prune),
     tagRules: keyedDiff(current.tagRules ?? [], incoming.tagRules ?? [], (r) => r.scope, false, opts.prune),
+    firstExperience: keyedDiff(
+      current.firstExperience ? [current.firstExperience] : [],
+      incoming.firstExperience ? [incoming.firstExperience] : [],
+      () => '*',
+      false,
+      opts.prune,
+    ),
     conflicts,
   };
 }
@@ -308,7 +332,8 @@ export function requiredActions(diff: ConfigDiff): { actions: string[]; ownerOnl
   // Only a NEW or PRUNED owner-only grant escalates the requirement - re-applying
   // a doc that already contains such a grant (unchanged) is not owner-gated.
   for (const g of [...diff.grants.create, ...diff.grants.delete]) if (ownerOnlyAction(g.action)) ownerOnly = true;
-  if (changed(diff.overlays).length || changed(diff.chains).length || changed(diff.featureFlags).length || changed(diff.catalogFields).length || changed(diff.tagRules).length) a.add('policy.edit');
+  const firstExpDiff = diff.firstExperience ? changed(diff.firstExperience).length : 0;
+  if (changed(diff.overlays).length || changed(diff.chains).length || changed(diff.featureFlags).length || changed(diff.catalogFields).length || changed(diff.tagRules).length || firstExpDiff) a.add('policy.edit');
   if (changed(diff.providers).length) a.add('catalog.provider.manage');
   return { actions: [...a], ownerOnly };
 }
@@ -360,6 +385,17 @@ export async function commitConfigApply(store: Store, diff: ConfigDiff, actorId:
   }
   for (const r of diff.tagRules.delete) await store.deleteCatalogTagRule(r.scope);
 
+  if (diff.firstExperience) {
+    for (const fe of [...diff.firstExperience.create, ...diff.firstExperience.update]) {
+      const parsed = normalizeFirstExperience(fe, { updatedAt: now, updatedBy: `user:${actorId}` });
+      if (parsed.ok) {
+        if (hasFirstExperienceOpinion(parsed.policy)) await store.putFirstExperience(parsed.policy);
+        else await store.deleteFirstExperience();
+      }
+    }
+    for (const _fe of diff.firstExperience.delete) await store.deleteFirstExperience();
+  }
+
   if (changed(diff.providers).length) {
     const existing = new Map((await store.listProviders()).map((p) => [p.id, p]));
     for (const p of diff.providers.create) {
@@ -395,6 +431,7 @@ export function diffSummary(diff: ConfigDiff): Record<string, unknown> {
     featureFlags: count(diff.featureFlags),
     catalogFields: count(diff.catalogFields),
     tagRules: count(diff.tagRules),
+    ...(diff.firstExperience && changed(diff.firstExperience).length ? { firstExperience: count(diff.firstExperience) } : {}),
     conflicts: diff.conflicts,
   };
 }

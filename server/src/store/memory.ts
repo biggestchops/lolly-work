@@ -36,6 +36,7 @@ import type { CredentialRow } from '../catalog/credentials.ts';
 import type { InstanceAssetRecord } from '../catalog/instance-assets.ts';
 import { sortFields, type AssetMetaRecord, type CatalogFieldDef } from '../catalog/asset-meta.ts';
 import type { CatalogTagRule } from '../catalog/tag-rules.ts';
+import type { FirstExperiencePolicy } from '../policy/first-experience.ts';
 import { sortCollections, type CollectionRecord } from '../catalog/collections.ts';
 import { sortProgrammes, withPartnerMarker, type ProgrammeRecord } from '../programmes/types.ts';
 import type { CompanyRecord, MembershipRecord } from '../programmes/people.ts';
@@ -201,6 +202,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
   const submitQuota = new Map<string, SubmitQuotaRow>();
   const catalogFields = new Map<string, CatalogFieldDef>();
   const tagRules = new Map<string, CatalogTagRule>();
+  let firstExperience: FirstExperiencePolicy | null = null;
   const assetMeta = new Map<string, AssetMetaRecord>();
   const collections = new Map<string, CollectionRecord>();
   const programmes = new Map<string, ProgrammeRecord>((seed?.programmes ?? []).map((p) => [p.id, p]));
@@ -1457,6 +1459,15 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     },
     async deleteCatalogTagRule(scope) {
       tagRules.delete(scope);
+    },
+    async getFirstExperience() {
+      return firstExperience ? structuredClone(firstExperience) : null;
+    },
+    async putFirstExperience(policy) {
+      firstExperience = structuredClone(policy);
+    },
+    async deleteFirstExperience() {
+      firstExperience = null;
     },
     async getAssetMeta(assetId) {
       return assetMeta.get(assetId) ?? null;

@@ -41,6 +41,7 @@ import type { CredentialRow } from '../catalog/credentials.ts';
 import type { InstanceAssetRecord } from '../catalog/instance-assets.ts';
 import type { AssetMetaRecord, CatalogFieldDef } from '../catalog/asset-meta.ts';
 import type { CatalogTagRule } from '../catalog/tag-rules.ts';
+import type { FirstExperiencePolicy } from '../policy/first-experience.ts';
 import type { CollectionRecord } from '../catalog/collections.ts';
 import type { AssetVersionRecord } from '../catalog/versions.ts';
 import type { ProviderRecord, ProviderState } from '../catalog/providers/types.ts';
@@ -1830,6 +1831,9 @@ export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, Bra
   getCatalogDeliverySnapshot(scope: string, kind: CatalogDeliverySnapshot['kind'], hash16: string, now: number): Promise<CatalogDeliverySnapshot | null>;
   putCatalogTagRule(rule: CatalogTagRule): Promise<void>;
   deleteCatalogTagRule(scope: string): Promise<void>;
+  getFirstExperience(): Promise<FirstExperiencePolicy | null>;
+  putFirstExperience(policy: FirstExperiencePolicy): Promise<void>;
+  deleteFirstExperience(): Promise<void>;
   getAssetMeta(assetId: string): Promise<AssetMetaRecord | null>;
   putAssetMeta(rec: AssetMetaRecord): Promise<void>;
   listAssetMeta(): Promise<AssetMetaRecord[]>;

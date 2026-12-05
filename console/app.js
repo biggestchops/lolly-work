@@ -25,6 +25,7 @@ import { buildThemeMaps, themeFromTokens, resolveCssColor } from './brand-theme.
 import { dayBound, localDateValue, zoneName } from './lifecycle-dates.js';
 import { renderDocPathChoices } from './docs-path-chooser.js';
 import { releaseCard, shouldShowBanner, updateNotice } from './update-notice.js';
+import { renderFirstExperienceView } from './first-experience.js';
 
 const $app = document.getElementById('app');
 const $tip = document.getElementById('tip');
@@ -1562,10 +1563,11 @@ async function viewAgents(main) {
 }
 
 // Settings link to the same routes as search and saved bookmarks.
-const LEGACY_INSTANCE_VIEWS = ['tools', 'catalog', 'providers', 'design', 'brand-pages', 'flags', 'injectables', 'limits'];
+const LEGACY_INSTANCE_VIEWS = ['tools', 'catalog', 'providers', 'design', 'brand-pages', 'first-use', 'flags', 'injectables', 'limits'];
 const SETTINGS_SECTIONS = [
   { title: 'Brand and app', items: [
     ['design', 'Review brand colours, typography and design rules.'],
+    ['first-use', 'Choose featured tools and utilities, theme defaults and the welcome notice.'],
     ['flags', 'Choose which optional features people can use.'],
     ['injectables', 'Publish banners, resources and extra tools to the app.'],
   ] },
@@ -9244,6 +9246,7 @@ const NAV_ICONS = {
   grants: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
   preview: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
   flags: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
+  'first-use': '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',
   brandPages: '<path d="M4 4h16v16H4z"/><path d="M4 9h16"/><path d="M9 14h6"/><path d="M9 17h3"/>',
   injectables: '<path d="M12 2v20"/><path d="M2 12h20"/><path d="M12 2l3 3-3 3-3-3z"/><circle cx="12" cy="12" r="2.5"/>',
   limits: '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
@@ -9396,6 +9399,7 @@ const VIEWS = {
   instance: { title: 'Settings', render: viewInstance },
   design: { title: 'Design system', render: viewDesignSystem },
   'brand-pages': { title: 'Brand pages', render: viewBrandPages },
+  'first-use': { title: 'First-use experience', render: main => renderFirstExperienceView(main, { el, api, toast, canEdit: canAction('policy.edit') }) },
   flags: { title: 'Feature flags', render: viewFeatureFlags },
   limits: { title: 'Limits and quotas', render: viewLimits },
   fleet: { title: 'Connected apps', render: viewFleet },
@@ -9471,7 +9475,7 @@ const NAV_TERMS = {
   users: 'invite invitations accounts requests', grants: 'grants roles rights',
   tokens: 'api scim service provisioning credentials', instance: 'deployment configuration preferences',
   injectables: 'injectables banners resources', fleet: 'fleet clients versions', rooms: 'collaboration sessions',
-  design: 'brand palette colour typography logo tokens', flags: 'features toggles',
+  design: 'brand palette colour typography logo tokens', 'first-use': 'welcome onboarding featured tools utilities theme default view favourites', flags: 'features toggles',
 };
 
 // The count after the Approvals label, drawn from the cached value.
