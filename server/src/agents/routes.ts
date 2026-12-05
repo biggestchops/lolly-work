@@ -149,6 +149,12 @@ export function registerAgentRoutes(router: ReturnType<typeof createRouter>, d: 
     const client = agentClientInfo(msg.params, msg.method === 'initialize');
     const requestAttribution = { ...agentAttribution(standing.record), ...(client ? { client } : {}) };
     const reply = (result: unknown) => sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, result }, { 'cache-control': 'no-store' });
+    // An account invitation is looked at again after the body arrived, whatever was asked:
+    // nothing is said to an agent whose inviter lost standing while it was sending.
+    if (standing.scope === 'account' && !await accountAgentStanding(d.store, standing.record)) {
+      res.setHeader('www-authenticate', 'Bearer realm="Lolly agents"');
+      return sendError(res, 401, 'AGENT_REVOKED', 'Use an active invitation for this document, project or account.');
+    }
     if (msg.method === 'initialize') {
       await d.audit(agentActor(standing.record), 'agent.connect', standing.scope === 'document' ? `session:${standing.record.sessionId}` : subjectOf(standing), { ...requestAttribution, client });
       const asked = object(msg.params) ? msg.params.protocolVersion : null;
@@ -161,7 +167,11 @@ export function registerAgentRoutes(router: ReturnType<typeof createRouter>, d: 
     }
     if (msg.method === 'ping') return reply({});
     if (standing.scope === 'account') {
-      if (msg.method === 'tools/list') return reply({ tools: (await account.offered(standing)).map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations })) });
+      if (msg.method === 'tools/list') {
+        const listed = (await account.offered(standing)).map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations }));
+        if (!await accountAgentStanding(d.store, standing.record)) { res.setHeader('www-authenticate', 'Bearer realm="Lolly agents"'); return sendError(res, 401, 'AGENT_REVOKED', 'Use an active invitation for this document, project or account.'); }
+        return reply({ tools: listed });
+      }
       if (msg.method !== 'tools/call') return sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
       const params = object(msg.params) ? msg.params : {}, args = object(params.arguments) ? params.arguments : {};
       const subject = subjectOf(standing);

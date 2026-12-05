@@ -15,7 +15,7 @@ import { createMemoryStore } from '../server/src/store/memory.ts';
 import { createMemoryBlobStore } from '../server/src/blobs/memory.ts';
 import { mintSessionCookie } from '../server/src/iam/sessions.ts';
 import type { Store, UserRecord } from '../server/src/store/types.ts';
-import { ACCOUNT_TOOLS, classifyAccountRoute, matchAccountRoute, withholdCredentials, WITHHELD } from '../server/src/agents/account.ts';
+import { ACCOUNT_TOOLS, classifyAccountRoute, matchAccountRoute, withholdBlock, withholdCredentials, WITHHELD } from '../server/src/agents/account.ts';
 import { withFreshPostgres } from './pg-test-schema.ts';
 
 type Invitation = { secret: string; endpoint: string; agent: { id: string } };
@@ -62,6 +62,13 @@ test('routes kept from an agent, and the routes behind each switch', () => {
     resultUrl: '/api/v1/jobs/j1/result?token=withheld&page=2', download: 'https://files.example/x?X-Amz-Signature=withheld&ok=1', plain: 'a?b',
     link: WITHHELD, guest: 'https://work.example/l/abc?s=withheld&v=1', note: WITHHELD,
     escaped: '/l/abc?%73=withheld', long: `${'x'.repeat(5000)} /l/abc?s=withheld` });
+
+  // A file handed over inline is checked too: its text is redacted, and a file that holds a bearer stays behind.
+  const key = `lwa_${'b'.repeat(43)}`;
+  assert.deepEqual(withholdBlock({ type: 'image', data: Buffer.from('plain pixels').toString('base64'), mimeType: 'image/png' }), { type: 'image', data: Buffer.from('plain pixels').toString('base64'), mimeType: 'image/png' });
+  assert.equal(withholdBlock({ type: 'image', data: Buffer.from(`tEXt ${key}`).toString('base64'), mimeType: 'image/png' }).type, 'text');
+  assert.equal(JSON.stringify(withholdBlock({ type: 'resource', resource: { uri: 'u', mimeType: 'image/svg+xml', text: `<svg><text>${key}</text></svg>` } })).includes(key), false);
+  assert.equal(JSON.stringify(withholdBlock({ type: 'resource', resource: { uri: 'u', mimeType: 'application/pdf', blob: Buffer.from(`/l/invite/abc.def`).toString('base64') } })).includes('blob'), false);
 
   // The tool list is closed: every tool is bound to one route, none to a route kept from agents,
   // and only delivery sits behind a switch.

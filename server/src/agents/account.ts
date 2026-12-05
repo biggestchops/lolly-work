@@ -120,6 +120,20 @@ export function matchAccountRoute(routes: readonly RouteDescription[], method: s
   return null;
 }
 
+/**
+ * A file handed over inline is content too. Its text goes through the same
+ * withholding as an answer, and a file whose bytes hold one of this instance's
+ * bearers or a way in (a pasted key in an SVG, a link in a PNG's text chunk) is
+ * not handed over at all.
+ */
+export function withholdBlock(block: Record<string, unknown>): Record<string, unknown> {
+  const encoded = [block.data, (block.resource as Record<string, unknown> | undefined)?.blob].filter((part): part is string => typeof part === 'string');
+  if (encoded.some(part => CREDENTIAL_VALUE.test(Buffer.from(part, 'base64').toString('latin1')))) {
+    return { type: 'text', text: 'This file holds a key or a sign-in link, so it was not handed to an agent. Ask the person to open it in Lolly.' };
+  }
+  return withholdCredentials(block) as Record<string, unknown>;
+}
+
 const id = { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' };
 const reads = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
 const own = (name: string, description: string, properties: OrgTool['inputSchema']['properties'], required: string[], route: OrgTool['route'], run: OrgTool['run']): AccountTool =>
@@ -259,7 +273,7 @@ export function createAccountTools(d: Dependencies) {
     const value = withholdCredentials(result.value) as Record<string, unknown>;
     // A file too large to hand over inline is fetched with a credential an invitation does not have.
     if (value.inline === false) { delete value.url; value.auth = 'This file is too large to hand to an agent. Ask the person to download it in Lolly.'; }
-    return { value, ...(result.blocks ? { blocks: result.blocks } : {}) };
+    return { value, ...(result.blocks ? { blocks: result.blocks.map(withholdBlock) } : {}) };
   }
   return { offered, call };
 }
