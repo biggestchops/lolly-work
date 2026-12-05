@@ -44,10 +44,10 @@ type Action = 'tool.use' | 'export.server' | 'catalog.read' | 'delivery.create';
 type Args = Record<string, unknown>;
 
 /** What a route answered, without the transport around it. */
-interface Answer { status: number; bytes: Buffer; header(name: string): unknown; json(): Record<string, unknown> }
+export interface Answer { status: number; bytes: Buffer; header(name: string): unknown; json(): Record<string, unknown> }
 
 /** A route's refusal, carrying the same code and details HTTP answers with. */
-class ToolRefusal extends Error {
+export class ToolRefusal extends Error {
   readonly code: string;
   readonly status: number;
   readonly detail: Record<string, unknown>;
@@ -59,14 +59,14 @@ class ToolRefusal extends Error {
   }
 }
 
-interface ToolContext {
+export interface ToolContext {
   /** Dispatch a route as this caller. A status of 400 or above throws its refusal. */
   call(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Answer>;
   origin: string;
 }
-interface ToolResult { value: Record<string, unknown>; blocks?: Record<string, unknown>[] }
+export interface ToolResult { value: Record<string, unknown>; blocks?: Record<string, unknown>[] }
 
-interface OrgTool {
+export interface OrgTool {
   name: string;
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, Record<string, unknown>>; required: string[]; additionalProperties: false };
@@ -261,7 +261,7 @@ export const ORG_TOOLS: OrgTool[] = [
 ];
 
 /** Checks a call's arguments against the tool's own schema, before any route runs. */
-function argumentProblem(tool: OrgTool, args: Args): string | null {
+export function argumentProblem(tool: Pick<OrgTool, 'inputSchema'>, args: Args): string | null {
   const { properties, required } = tool.inputSchema;
   for (const key of Object.keys(args)) if (!Object.hasOwn(properties, key)) return `unknown argument: ${key.slice(0, 80)}`;
   for (const key of required) if (args[key] === undefined) return `missing argument: ${key}`;

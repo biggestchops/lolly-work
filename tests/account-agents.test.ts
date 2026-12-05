@@ -15,7 +15,7 @@ import { createMemoryStore } from '../server/src/store/memory.ts';
 import { createMemoryBlobStore } from '../server/src/blobs/memory.ts';
 import { mintSessionCookie } from '../server/src/iam/sessions.ts';
 import type { Store, UserRecord } from '../server/src/store/types.ts';
-import { classifyAccountRoute, matchAccountRoute, withholdCredentials, WITHHELD } from '../server/src/agents/account.ts';
+import { ACCOUNT_TOOLS, classifyAccountRoute, matchAccountRoute, withholdCredentials, WITHHELD } from '../server/src/agents/account.ts';
 import { withFreshPostgres } from './pg-test-schema.ts';
 
 type Invitation = { secret: string; endpoint: string; agent: { id: string } };
@@ -55,9 +55,20 @@ test('routes kept from an agent, and the routes behind each switch', () => {
 
   // A bearer that would outlive the invitation never reaches the agent.
   assert.deepEqual(withholdCredentials({ jobId: 'j1', resultToken: 'lwj_abc', nested: [{ secret: 's', name: 'kept' }], tokens: [{ id: 't1', label: 'Script' }],
-    resultUrl: '/api/v1/jobs/j1/result?token=lwj_abc&page=2', download: 'https://files.example/x?X-Amz-Signature=abc&ok=1', plain: 'a?b' }),
+    resultUrl: '/api/v1/jobs/j1/result?token=lwj_abc&page=2', download: 'https://files.example/x?X-Amz-Signature=abc&ok=1', plain: 'a?b',
+    link: '/l/invite/eyJhbGciOi.signed', guest: 'https://work.example/l/abc?s=SIGNED&v=1', note: `key lwa_${'a'.repeat(43)} pasted here` }),
   { jobId: 'j1', resultToken: WITHHELD, nested: [{ secret: WITHHELD, name: 'kept' }], tokens: [{ id: 't1', label: 'Script' }],
-    resultUrl: '/api/v1/jobs/j1/result?token=withheld&page=2', download: 'https://files.example/x?X-Amz-Signature=withheld&ok=1', plain: 'a?b' });
+    resultUrl: '/api/v1/jobs/j1/result?token=withheld&page=2', download: 'https://files.example/x?X-Amz-Signature=withheld&ok=1', plain: 'a?b',
+    link: WITHHELD, guest: 'https://work.example/l/abc?s=withheld&v=1', note: WITHHELD });
+
+  // The tool list is closed: every tool is bound to one route, none to a route kept from agents,
+  // and only delivery sits behind a switch.
+  assert.equal(new Set(ACCOUNT_TOOLS.map(tool => tool.name)).size, ACCOUNT_TOOLS.length);
+  for (const tool of ACCOUNT_TOOLS) {
+    assert.notEqual(cls(tool.route.method, tool.route.path), 'never', tool.name);
+    assert.equal('path' in tool.inputSchema.properties || 'method' in tool.inputSchema.properties || 'url' in tool.inputSchema.properties, false, `${tool.name} takes no address`);
+  }
+  assert.deepEqual(ACCOUNT_TOOLS.filter(tool => cls(tool.route.method, tool.route.path) !== 'open').map(tool => tool.name), ['deliver_render']);
 
   const routes = [{ method: 'GET', path: '/api/v1/users/:id', delivery: 'person-private' as const, declared: false },
     { method: 'DELETE', path: '/api/v1/scim/tokens/*', delivery: 'person-private' as const, declared: false }];
@@ -77,6 +88,8 @@ async function exercise(store: Store) {
   const now = new Date().toISOString();
   await store.putProject({ id: 'mine', name: 'Mine', ownerId: member.id, visibility: 'private', createdAt: now });
   await store.putProject({ id: 'theirs', name: 'Theirs', ownerId: other.id, visibility: 'private', createdAt: now });
+  await store.putSession({ id: 'mysession', projectId: 'mine', toolId: 'design', toolVersion: '1', inputs: { title: 'Launch poster' }, meta: {}, createdBy: member.id, updatedBy: member.id, rev: 1, updatedAt: now });
+  await store.putSession({ id: 'outside', projectId: 'theirs', toolId: 'design', toolVersion: '1', inputs: { title: 'Private' }, meta: {}, createdBy: other.id, updatedBy: other.id, rev: 1, updatedAt: now });
   let app: ReturnType<typeof buildApp>;
   const server = createServer((req, res) => void app(req, res));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -93,21 +106,22 @@ async function exercise(store: Store) {
     // The agent's own rate limit (24 calls, refilled at 4 a second) is real here, so a refused call waits and asks again.
     for (let attempt = 0; ; attempt++) {
       const response = await fetch(base + '/api/workspace/mcp', { method: 'POST', headers: { authorization: `Bearer ${invitation.secret}`, origin, 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params ? { params } : {}) }) });
-      if (response.status !== 429 || attempt === 8) return { status: response.status, body: await response.json() as { result: Result } };
+      if (response.status !== 429 || attempt === 8) return { status: response.status, body: await response.json() as { result?: Result; error?: { code: number | string; message: string } } };
       await response.arrayBuffer(); await new Promise(resolve => setTimeout(resolve, 400));
     }
   };
-  const call = async (invitation: Invitation, name: string, args: Record<string, unknown> = {}) => (await rpc(invitation, 'tools/call', { name, arguments: args })).body.result;
-  const api = async (invitation: Invitation, method: string, path: string, body?: Record<string, unknown>) => {
-    const result = await call(invitation, 'call_api', { method, path, ...(body ? { body } : {}) });
-    assert.equal(result.isError, undefined, result.content?.[0]?.text ?? 'call_api failed');
-    return (result.structuredContent as { route: string; result: Record<string, unknown> });
+  const call = async (invitation: Invitation, name: string, args: Record<string, unknown> = {}) => (await rpc(invitation, 'tools/call', { name, arguments: args })).body;
+  const value = async (invitation: Invitation, name: string, args: Record<string, unknown> = {}) => {
+    const { result } = await call(invitation, name, args);
+    assert.ok(result); assert.equal(result.isError, undefined, result.content?.at(-1)?.text ?? `${name} failed`);
+    return result.structuredContent!;
   };
-  const refused = async (invitation: Invitation, method: string, path: string, body?: Record<string, unknown>): Promise<Refusal> => {
-    const result = await call(invitation, 'call_api', { method, path, ...(body ? { body } : {}) });
-    assert.equal(result.isError, true, `${method} ${path} should be refused`);
-    return JSON.parse(result.content![0]!.text) as Refusal;
+  const refused = async (invitation: Invitation, name: string, args: Record<string, unknown> = {}): Promise<Refusal> => {
+    const { result } = await call(invitation, name, args);
+    assert.equal(result?.isError, true, `${name} should be refused`);
+    return JSON.parse(result!.content!.at(-1)!.text) as Refusal;
   };
+  const toolsOf = async (invitation: Invitation) => (await rpc(invitation, 'tools/list')).body.result!.tools!.map(tool => tool.name);
   try {
     const a = await invite(member), readOnly = await invite(member, 'viewer'), boss = await invite(admin);
 
@@ -119,75 +133,42 @@ async function exercise(store: Store) {
     assert.deepEqual(listing.agents.map(row => row.id).sort(), [a.agent.id, readOnly.agent.id].sort());
     assert.equal((await fetch(base + '/api/v1/projects', { headers: { authorization: `Bearer ${a.secret}` } })).status, 401, 'an account credential does not grant REST access');
     assert.equal((await rpc(a, 'ping', {}, 'https://elsewhere.invalid')).status, 403);
+    assert.equal((await fetch(base + '/api/v1/me/agents', { method: 'POST', headers: { authorization: `Bearer ${a.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ label: 'x', role: 'editor', hours: 1 }) })).status, 401, 'an agent cannot mint an agent');
 
-    assert.deepEqual((await rpc(a, 'tools/list')).body.result.tools!.map(tool => tool.name), ['read_profile', 'list_api', 'call_api']);
-    const profile = (await call(a, 'read_profile')).structuredContent as { invitation: { id: string; mayWrite: boolean }; mayAct: Record<string, boolean>; profile: Record<string, unknown> };
-    assert.equal(profile.invitation.id, a.agent.id); assert.equal(profile.invitation.mayWrite, true); assert.ok(profile.profile);
+    // A fixed list of tools. None takes an address; delivery waits for its switch; a viewer only reads.
+    const tools = await toolsOf(a);
+    for (const name of ['read_profile', 'list_projects', 'list_project_sessions', 'read_session', 'list_tools', 'describe_tool', 'validate', 'search_assets', 'request_approval']) assert.ok(tools.includes(name), name);
+    for (const name of ['call_api', 'list_api', 'deliver_render']) assert.equal(tools.includes(name), false, name);
+    const viewerTools = await toolsOf(readOnly);
+    assert.ok(viewerTools.includes('list_projects')); assert.equal(viewerTools.includes('request_approval'), false);
+    assert.deepEqual(await toolsOf(boss), tools, 'an administrator’s agent is offered the same reviewed tools');
 
-    // The route list is what this invitation may call: nothing kept from agents, no writes for a viewer.
-    const routesOf = async (invitation: Invitation) => ((await call(invitation, 'list_api', { limit: 200 })).structuredContent as { total: number; routes: { method: string; path: string }[] });
-    const listed = await routesOf(a), has = (rows: { method: string; path: string }[], method: string, path: string) => rows.some(row => row.method === method && row.path === path);
-    const everyRoute = [...listed.routes, ...((await call(a, 'list_api', { limit: 200, offset: 200 })).structuredContent as { routes: { method: string; path: string }[] }).routes,
-      ...((await call(a, 'list_api', { limit: 200, offset: 400 })).structuredContent as { routes: { method: string; path: string }[] }).routes];
-    assert.equal(everyRoute.length, listed.total);
-    assert.ok(has(everyRoute, 'GET', '/api/v1/projects')); assert.ok(has(everyRoute, 'POST', '/api/v1/projects')); assert.ok(has(everyRoute, 'GET', '/api/v1/users'));
-    assert.equal(has(everyRoute, 'POST', '/api/v1/tokens'), false); assert.equal(has(everyRoute, 'POST', '/api/v1/me/agents'), false);
-    assert.equal(has(everyRoute, 'POST', '/api/v1/projects/:id/invite-links'), false, 'behind a switch that is off');
-    assert.ok(everyRoute.every(row => row.path.startsWith('/api/v1/')));
-    assert.ok((await routesOf(readOnly)).routes.every(row => row.method === 'GET'));
-    const filtered = (await call(a, 'list_api', { query: 'catalog' })).structuredContent as { routes: { path: string }[] };
-    assert.ok(filtered.routes.length > 0 && filtered.routes.every(row => row.path.includes('catalog')));
+    const profile = await value(a, 'read_profile'); assert.ok(Object.keys(profile).length > 0);
 
-    // A call answers as the person: their projects and no one else's.
-    const projects = await api(a, 'GET', '/api/v1/projects');
-    assert.equal(projects.route, 'GET /api/v1/projects');
-    const names = JSON.stringify(projects.result); assert.ok(names.includes('Mine')); assert.equal(names.includes('Theirs'), false);
-    assert.equal((await refused(a, 'GET', '/api/v1/projects/theirs/sessions')).status, (await http(member, 'GET', '/api/v1/projects/theirs/sessions')).status, 'another person’s private project answers the agent as it answers the person');
+    // Each tool answers as the person: their projects and sessions, and no one else's.
+    const names = JSON.stringify(await value(a, 'list_projects')); assert.ok(names.includes('Mine')); assert.equal(names.includes('Theirs'), false);
+    assert.ok(JSON.stringify(await value(a, 'list_project_sessions', { projectId: 'mine' })).includes('mysession'));
+    assert.ok(JSON.stringify(await value(readOnly, 'read_session', { sessionId: 'mysession' })).includes('Launch poster'));
+    assert.equal((await refused(a, 'list_project_sessions', { projectId: 'theirs' })).status, (await http(member, 'GET', '/api/v1/projects/theirs/sessions')).status, 'another person’s project answers the agent as it answers the person');
+    assert.equal((await refused(a, 'read_session', { sessionId: 'outside' })).status, (await http(member, 'GET', '/api/v1/sessions/outside')).status);
+    assert.equal(JSON.stringify(await call(a, 'read_session', { sessionId: 'outside' })).includes('Private'), false);
 
-    // A write is the person's write, recorded as the agent's.
-    const created = await api(a, 'POST', '/api/v1/projects', { name: 'Made by the agent' });
-    const createdId = (created.result.project as { id: string } | undefined)?.id ?? (created.result as { id?: string }).id;
-    assert.ok(createdId, JSON.stringify(created.result));
-    assert.equal((await store.getProject(createdId!))?.ownerId, member.id);
-    const audit = await store.listAudit();
-    const made = audit.find(event => event.action === 'project.create' && event.subject === `project:${createdId}`);
-    assert.equal(made?.actor, `agent:${a.agent.id}`); assert.equal(made?.payload?.invitedBy, `user:${member.id}`); assert.equal(made?.payload?.scope, 'account');
-    assert.ok(audit.some(event => event.action === 'agent.tool-call' && event.actor === `agent:${a.agent.id}` && event.subject === `user:${member.id}`
-      && event.payload?.tool === 'call_api' && event.payload?.method === 'POST' && event.payload?.path === '/api/v1/projects' && event.payload?.outcome === 'succeeded'));
+    // Arguments are checked against the tool's own schema, and nothing outside the list exists.
+    assert.equal((await refused(a, 'read_session', { sessionId: '../../tokens' })).code, 'INVALID_INPUT');
+    assert.equal((await refused(a, 'list_projects', { path: '/api/v1/tokens' })).code, 'INVALID_INPUT');
+    assert.equal((await call(a, 'call_api', { method: 'POST', path: '/api/v1/tokens' })).error?.message, 'Unknown tool');
 
-    // A viewer invitation reads and does not write.
-    assert.ok(JSON.stringify((await api(readOnly, 'GET', '/api/v1/projects')).result).includes('Mine'));
-    assert.equal((await refused(readOnly, 'POST', '/api/v1/projects', { name: 'No' })).code, 'READ_ONLY');
+    // A viewer invitation does not write, and delivery waits for an administrator.
+    assert.equal((await refused(readOnly, 'request_approval', { renderId: 'r1' })).code, 'READ_ONLY');
+    assert.match((await refused(a, 'deliver_render', { renderId: 'r1', destinationId: 'd1' })).message, /administrator has not allowed/);
 
-    // Credentials, sign-in and agent invitations stay with the person, whatever their role.
-    for (const who of [a, boss]) {
-      for (const [method, path] of [['POST', '/api/v1/tokens'], ['POST', '/api/v1/me/agents'], ['POST', '/api/v1/projects/mine/agents'], ['POST', '/api/v1/me/revoke-sessions']] as const) {
-        assert.equal((await refused(who, method, path, { label: 'x', role: 'editor', hours: 1 })).code, 'FORBIDDEN', `${method} ${path}`);
-      }
-    }
-    for (const path of ['/api/auth/login', '/api/workspace/mcp', 'https://elsewhere.invalid/api/v1/projects', '//elsewhere.invalid/api/v1/projects', '/api/v1/../auth/login', '/api/v1/projects#access_token=SECRET']) {
-      const answer = await refused(a, 'POST', path, {}); assert.ok(['INVALID_INPUT', 'NOT_FOUND', 'FORBIDDEN'].includes(answer.code), `${path}: ${answer.code}`);
-    }
-    assert.equal((await call(a, 'call_api', { method: 'GET', path: '/api/v1/projects', extra: true })).isError, true);
+    // The audit trail names the agent, the person and the tool, and holds no argument.
+    const trail = (await store.listAudit()).filter(event => event.action === 'agent.tool-call' && event.actor === `agent:${a.agent.id}`);
+    assert.ok(trail.some(event => event.subject === `user:${member.id}` && event.payload?.tool === 'list_project_sessions' && event.payload?.outcome === 'succeeded'
+      && event.payload?.invitedBy === `user:${member.id}` && event.payload?.scope === 'account'));
+    assert.ok(trail.some(event => event.payload?.tool === 'unknown' && event.payload?.outcome === 'rejected'));
+    assert.equal(JSON.stringify(trail).includes('mysession'), false); assert.equal(JSON.stringify(trail).includes('/api/v1/tokens'), false);
     assert.equal((await store.listAccountAgents(member.id)).length, 2, 'no invitation was minted by an agent');
-    // The audit trail holds the route's pattern, never the path, query or fragment as sent.
-    await api(a, 'GET', '/api/v1/projects/mine/sessions?note=PRIVATE-NOTE');
-    const trail = JSON.stringify((await store.listAudit()).filter(event => event.action === 'agent.tool-call'));
-    assert.equal(trail.includes('PRIVATE-NOTE'), false); assert.equal(trail.includes('SECRET'), false); assert.ok(trail.includes('/api/v1/projects/:id/sessions'));
-
-    // Administration follows the person's role: refused for a member by the route itself, open to an administrator's agent.
-    const denied = await refused(a, 'GET', '/api/v1/users'); assert.equal(denied.code, 'FORBIDDEN'); assert.equal(denied.status, 403);
-    assert.ok(JSON.stringify((await api(boss, 'GET', '/api/v1/users')).result).includes('member@example.invalid'));
-
-    // The three switches are off until an administrator turns one on.
-    const off = await refused(a, 'POST', '/api/v1/projects/mine/invite-links', {});
-    assert.equal(off.code, 'FORBIDDEN'); assert.match(off.message, /administrator has not allowed/);
-    assert.match((await refused(boss, 'POST', '/api/v1/approvals/apr_none/act', { action: 'approve' })).message, /administrator has not allowed/);
-    assert.match((await refused(readOnly, 'GET', '/api/v1/projects/mine/invite-links')).message, /administrator has not allowed/, 'a link that lets someone in is not read without the switch');
-    await store.putFlagGovernance({ id: 'agents-account-invite', default: 'on', updatedAt: now });
-    const on = await call(a, 'call_api', { method: 'POST', path: '/api/v1/projects/mine/invite-links', body: {} });
-    assert.doesNotMatch(on.content?.[0]?.text ?? '', /administrator has not allowed/, 'the route itself now answers');
-    assert.ok(has((await routesOf(a)).routes.concat(((await call(a, 'list_api', { limit: 200, offset: 200 })).structuredContent as { routes: { method: string; path: string }[] }).routes), 'POST', '/api/v1/projects/:id/invite-links'));
 
     // Revoking, turning invitations off, and a disabled inviter.
     assert.equal((await http(other, 'DELETE', `/api/v1/me/agents/${a.agent.id}`)).status, 404, 'only the inviter revokes');

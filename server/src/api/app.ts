@@ -11193,6 +11193,7 @@ export function buildApp(deps: AppDeps): App {
   registerShareRoutes(router, { config, store, memberOf, requireAction, projectAccessOf, audit });
   registerAgentRoutes(router, { store, config, blobs, memberOf, projectAccessOf, audit, origin: config.instance.baseUrl, rooms: deps.agentRooms, projectRequest: agentRequests.run,
     delegated: (req) => !!agentRequests.principal(req), routes: () => router.descriptions(),
+    accountRequest: agentRequests.answer, durableRenders: !!deps.onRenderRunner,
     flagOn: async (id) => resolveFeatureFlags(await store.listFlagGovernance())[id]?.default === true });
 
   router.add('GET', '/api/v1/projects/:id/presence', async (req, res, ctx) => {
