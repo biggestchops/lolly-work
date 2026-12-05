@@ -5,11 +5,13 @@ import { IncomingMessage, type ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import { Writable } from 'node:stream';
 import type { createRouter } from '../api/router.ts';
-import type { ProjectAgentRecord, UserRecord } from '../store/types.ts';
+import type { AccountAgentRecord, ProjectAgentRecord, UserRecord } from '../store/types.ts';
 
 export interface AgentSessionCreation { agentId: string; requestId: string; digest: string; sessionId: string }
-export type ProjectRequestRunner = (user: UserRecord, method: 'GET' | 'POST' | 'PUT', path: string,
-  body?: Record<string, unknown> | Buffer, creation?: AgentSessionCreation, agent?: ProjectAgentRecord) => Promise<Record<string, unknown>>;
+/** The invitation a delegated request runs under: one project's, or a person's whole account. */
+export type DelegatingAgent = ProjectAgentRecord | AccountAgentRecord;
+export type ProjectRequestRunner = (user: UserRecord, method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string,
+  body?: Record<string, unknown> | Buffer, creation?: AgentSessionCreation, agent?: DelegatingAgent) => Promise<Record<string, unknown>>;
 
 export class ResponseCapture extends Writable {
   statusCode = 200;
@@ -29,8 +31,8 @@ export class ResponseCapture extends Writable {
 }
 
 export function createProjectRequests(router: ReturnType<typeof createRouter>) {
-  const context = new AsyncLocalStorage<ProjectAgentRecord>();
-  const principals = new WeakMap<IncomingMessage, { userId: string; creation?: AgentSessionCreation; agent?: ProjectAgentRecord }>();
+  const context = new AsyncLocalStorage<DelegatingAgent>();
+  const principals = new WeakMap<IncomingMessage, { userId: string; creation?: AgentSessionCreation; agent?: DelegatingAgent }>();
   const run: ProjectRequestRunner = async (user, method, path, body, creation, agent) => {
     const req = new IncomingMessage(new Socket()); req.method = method; req.url = path;
     const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body ? JSON.stringify(body) : '');

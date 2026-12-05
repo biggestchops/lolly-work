@@ -3,7 +3,7 @@
 import { randomId, sha256Hex } from '../lib/crypto.ts';
 import { evaluate, mayEditCollab, mayJoinCollab, type Grant, type Role } from '../rbac/evaluate.ts';
 import { accessAtLeast, effectiveProjectAccess } from '../rbac/project-access.ts';
-import type { DocumentAgentRecord, ProjectAgentRecord, Store, UserRecord } from '../store/types.ts';
+import type { AccountAgentRecord, DocumentAgentRecord, ProjectAgentRecord, Store, UserRecord } from '../store/types.ts';
 
 export const AGENT_TOKEN_PREFIX = 'lwa_';
 export const agentSecret = () => { const secret = AGENT_TOKEN_PREFIX + randomId(32); return { secret, tokenHash: sha256Hex(secret) }; };
@@ -47,6 +47,19 @@ export async function agentStanding(store: Store, record: DocumentAgentRecord) {
   return { record: current, creator, agent: creator, session, project, mayEdit, grants };
 }
 
+/**
+ * An account invitation stands for as long as its inviter does. It carries no
+ * project or document: each request the agent makes is answered by the route
+ * the person would reach, with the person's current role, groups and grants.
+ */
+export async function accountAgentStanding(store: Store, record: AccountAgentRecord) {
+  const current = await store.getAccountAgent(record.id);
+  if (!current || current.revokedAt || !Number.isFinite(Date.parse(current.expiresAt)) || Date.parse(current.expiresAt) <= Date.now()) return null;
+  const creator = await store.getUser(current.createdBy);
+  if (!creator || creator.disabledAt || current.userId !== current.createdBy) return null;
+  return { record: current, creator, mayEdit: current.role === 'editor', grants: await store.listGrants() };
+}
+
 export async function resolveAgent(store: Store, authorization: string | undefined) {
   if (!authorization?.startsWith('Bearer ')) return null;
   const secret = authorization.slice(7);
@@ -54,6 +67,8 @@ export async function resolveAgent(store: Store, authorization: string | undefin
   const record = await store.findDocumentAgentByHash(sha256Hex(secret));
   if (record) { const standing = await agentStanding(store, record); return standing ? { ...standing, scope: 'document' as const } : null; }
   const project = await store.findProjectAgentByHash(sha256Hex(secret));
-  const standing = project ? await projectAgentStanding(store, project) : null;
-  return standing ? { ...standing, scope: 'project' as const } : null;
+  if (project) { const standing = await projectAgentStanding(store, project); return standing ? { ...standing, scope: 'project' as const } : null; }
+  const account = await store.findAccountAgentByHash(sha256Hex(secret));
+  const standing = account ? await accountAgentStanding(store, account) : null;
+  return standing ? { ...standing, scope: 'account' as const } : null;
 }

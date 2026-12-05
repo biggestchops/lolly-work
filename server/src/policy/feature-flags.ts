@@ -104,6 +104,36 @@ export const GOVERNABLE_FLAGS: readonly GovernableFlag[] = [
     builtinDefault: true,
     info: 'Offers each colourway of the design system as a colour choice for two-colour icons and for photos, in Assets and the asset picker. A brand that wants its icons and photos shown only in their own colours forces this off and hides the toggle. Anything already made with a colourway keeps its colours.',
   },
+  // Account agent invitations (agents/account.ts). Service switches: only the
+  // instance setting decides them, and no shell toggle exists for any of the four.
+  {
+    id: 'agents-account',
+    label: 'Account agent invitations',
+    builtinDefault: true,
+    instanceOnly: true,
+    info: 'Lets a person invite an AI agent to act for them across this instance through MCP. The agent has that person’s current permissions and no more, administration included, for at most 7 days, and the person can revoke it at any time. Off stops new invitations; invitations already made keep working until they expire or are revoked.',
+  },
+  {
+    id: 'agents-account-approve',
+    label: 'Account agents may decide approvals',
+    builtinDefault: false,
+    instanceOnly: true,
+    info: 'Lets an account agent approve or decline approval requests and access requests its inviter could decide. Off by default: a decision stays with a person.',
+  },
+  {
+    id: 'agents-account-deliver',
+    label: 'Account agents may deliver outside',
+    builtinDefault: false,
+    instanceOnly: true,
+    info: 'Lets an account agent send finished files to the delivery destinations its inviter could use. Off by default.',
+  },
+  {
+    id: 'agents-account-invite',
+    label: 'Account agents may invite people',
+    builtinDefault: false,
+    instanceOnly: true,
+    info: 'Lets an account agent invite people, add or remove project members and create public links, as its inviter could. Off by default. An agent can never invite another agent.',
+  },
 ] as const;
 
 const FLAG_BY_ID = new Map<string, GovernableFlag>(GOVERNABLE_FLAGS.map((f) => [f.id, f]));
