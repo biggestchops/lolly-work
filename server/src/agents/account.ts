@@ -173,7 +173,7 @@ export function createAccountTools(d: Dependencies) {
   return async (admitted: Standing, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
     let standing = admitted;
     // The invitation was admitted before the request body was read. Look again now,
-    // so a revocation or expiry that landed while the body arrived stops the call
+    // so a revocation or expiry that happened while the body arrived stops the call
     // before any route runs.
     const fresh = await accountAgentStanding(d.store, standing.record);
     if (!fresh) throw refusal('AGENT_REVOKED', 'Ask the inviter for an active invitation.');
