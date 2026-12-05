@@ -14,7 +14,7 @@ import { createProjectTools, projectTools, projectWriteTools } from './project-t
 import { agentClientInfo } from './client-info.ts';
 import { agentActor, agentAttribution } from './attribution.ts';
 import { agentSecret, principalOf, projectAgentStanding, resolveAgent } from './access.ts';
-import { accountTools, createAccountTools, registerAccountInvitations } from './account.ts';
+import { accountTools, createAccountTools, matchAccountRoute, registerAccountInvitations } from './account.ts';
 import { displayName } from '../iam/member.ts';
 import type { AgentRoomBridge } from './types.ts';
 import { JSON_BODY_CONTROL_BYTES } from '../api/body-limits.ts';
@@ -165,9 +165,12 @@ export function registerAgentRoutes(router: ReturnType<typeof createRouter>, d: 
         await d.audit(agentActor(standing.record), 'agent.tool-call', subject, { ...requestAttribution, tool: 'unknown', outcome: 'rejected', code: 'UNKNOWN_TOOL' });
         return sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown tool' } });
       }
-      // What was asked for is recorded as the method and the path without its query: a query can carry content.
-      const asked = definition.name === 'call_api' && typeof args.path === 'string'
-        ? { method: String(args.method ?? '').slice(0, 8), path: args.path.split('?')[0]!.slice(0, 200) } : {};
+      // What was asked for is recorded as the method and the route's own pattern, never the
+      // path as sent: an id, a query or a fragment can carry content or a secret.
+      const askedMethod = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].find(method => method === args.method);
+      let askedRoute: string | undefined;
+      try { askedRoute = askedMethod && typeof args.path === 'string' ? matchAccountRoute(d.routes(), askedMethod, new URL(args.path, 'http://local').pathname)?.path : undefined; } catch { /* not an address */ }
+      const asked = definition.name === 'call_api' ? { method: askedMethod ?? 'unknown', path: askedRoute ?? 'unmatched' } : {};
       try {
         if (Object.keys(args).some(key => !Object.hasOwn(definition.inputSchema.properties, key))) throw Object.assign(new Error('INVALID_INPUT'), { detail: 'Check the tool’s arguments before trying again.' });
         const value = await callAccountTool(standing, definition.name, args);

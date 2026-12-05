@@ -15,7 +15,7 @@ import { createMemoryStore } from '../server/src/store/memory.ts';
 import { createMemoryBlobStore } from '../server/src/blobs/memory.ts';
 import { mintSessionCookie } from '../server/src/iam/sessions.ts';
 import type { Store, UserRecord } from '../server/src/store/types.ts';
-import { classifyAccountRoute, matchAccountRoute } from '../server/src/agents/account.ts';
+import { classifyAccountRoute, matchAccountRoute, withholdCredentials, WITHHELD } from '../server/src/agents/account.ts';
 import { withFreshPostgres } from './pg-test-schema.ts';
 
 type Invitation = { secret: string; endpoint: string; agent: { id: string } };
@@ -31,7 +31,18 @@ test('routes kept from an agent, and the routes behind each switch', () => {
     ['POST', '/api/v1/me/revoke-sessions'], ['DELETE', '/api/v1/me/identities/:idp/:subjectHash'], ['DELETE', '/api/v1/users/:id/identities/:idp/:subjectHash'],
     ['POST', '/api/v1/users/:id/password/unlock'], ['POST', '/api/v1/admin/password-links'], ['POST', '/api/v1/auth/device'], ['GET', '/api/v1/auth/device/pending'],
     ['POST', '/api/v1/system/setup/configuration'],
+    // A credential under any resource, not only the instance's own token routes.
+    ['POST', '/api/v1/programmes/:id/tokens'], ['PUT', '/api/v1/programmes/:id/tokens/:tokenId'], ['DELETE', '/api/v1/programmes/:id/tokens/:tokenId'],
+    ['PUT', '/api/v1/catalog/providers/:id/credential'], ['DELETE', '/api/v1/edge/providers/:id/credential'], ['PUT', '/api/v1/tokens/:id/programme'],
+    ['POST', '/api/v1/users/:id/revoke-sessions'], ['POST', '/api/v1/programmes/:id/view-as'], ['POST', '/api/v1/view-as/end'], ['GET', '/api/v1/config/export'],
+    ['POST', '/api/v1/some/future/resource/:id/tokens'],
   ] as const) assert.equal(cls(method, path), 'never', `${method} ${path}`);
+  assert.equal(cls('POST', '/api/v1/catalog/submissions/:id/act'), 'approve', 'a decision under any resource');
+  assert.equal(cls('POST', '/api/v1/access-requests/:id/decline'), 'approve');
+  for (const [method, path] of [['POST', '/api/v1/programmes/:id/people'], ['PUT', '/api/v1/projects/:id/sharing'], ['PUT', '/api/v1/projects/:id/members/:userId/expiry'],
+    ['GET', '/api/v1/projects/:id/invite-links'], ['GET', '/api/v1/links'], ['POST', '/api/v1/links/:id/revoke'], ['POST', '/api/v1/invitations/:id/link']] as const) {
+    assert.equal(cls(method, path), 'invite', `${method} ${path}`);
+  }
   assert.equal(cls('POST', '/api/v1/approvals/:id/act'), 'approve');
   assert.equal(cls('POST', '/api/v1/access-requests/:id/approve'), 'approve');
   assert.equal(cls('POST', '/api/v1/approvals'), 'open', 'asking for an approval is not deciding one');
@@ -41,6 +52,12 @@ test('routes kept from an agent, and the routes behind each switch', () => {
   for (const [method, path] of [['GET', '/api/v1/approvals/:id'], ['GET', '/api/v1/deliveries'], ['GET', '/api/v1/projects/:id/members'], ['GET', '/api/v1/tokens'],
     ['GET', '/api/v1/me/agents'], ['POST', '/api/v1/projects'], ['POST', '/api/v1/grants'], ['PUT', '/api/v1/users/:id/local-groups'], ['POST', '/api/v1/render'],
     ['GET', '/api/v1/agents/activity']] as const) assert.equal(cls(method, path), 'open', `${method} ${path}`);
+
+  // A bearer that would outlive the invitation never reaches the agent.
+  assert.deepEqual(withholdCredentials({ jobId: 'j1', resultToken: 'lwj_abc', nested: [{ secret: 's', name: 'kept' }], tokens: [{ id: 't1', label: 'Script' }],
+    resultUrl: '/api/v1/jobs/j1/result?token=lwj_abc&page=2', download: 'https://files.example/x?X-Amz-Signature=abc&ok=1', plain: 'a?b' }),
+  { jobId: 'j1', resultToken: WITHHELD, nested: [{ secret: WITHHELD, name: 'kept' }], tokens: [{ id: 't1', label: 'Script' }],
+    resultUrl: '/api/v1/jobs/j1/result?token=withheld&page=2', download: 'https://files.example/x?X-Amz-Signature=withheld&ok=1', plain: 'a?b' });
 
   const routes = [{ method: 'GET', path: '/api/v1/users/:id', delivery: 'person-private' as const, declared: false },
     { method: 'DELETE', path: '/api/v1/scim/tokens/*', delivery: 'person-private' as const, declared: false }];
@@ -148,11 +165,15 @@ async function exercise(store: Store) {
         assert.equal((await refused(who, method, path, { label: 'x', role: 'editor', hours: 1 })).code, 'FORBIDDEN', `${method} ${path}`);
       }
     }
-    for (const path of ['/api/auth/login', '/api/workspace/mcp', 'https://elsewhere.invalid/api/v1/projects', '//elsewhere.invalid/api/v1/projects', '/api/v1/../auth/login']) {
+    for (const path of ['/api/auth/login', '/api/workspace/mcp', 'https://elsewhere.invalid/api/v1/projects', '//elsewhere.invalid/api/v1/projects', '/api/v1/../auth/login', '/api/v1/projects#access_token=SECRET']) {
       const answer = await refused(a, 'POST', path, {}); assert.ok(['INVALID_INPUT', 'NOT_FOUND', 'FORBIDDEN'].includes(answer.code), `${path}: ${answer.code}`);
     }
     assert.equal((await call(a, 'call_api', { method: 'GET', path: '/api/v1/projects', extra: true })).isError, true);
     assert.equal((await store.listAccountAgents(member.id)).length, 2, 'no invitation was minted by an agent');
+    // The audit trail holds the route's pattern, never the path, query or fragment as sent.
+    await api(a, 'GET', '/api/v1/projects/mine/sessions?note=PRIVATE-NOTE');
+    const trail = JSON.stringify((await store.listAudit()).filter(event => event.action === 'agent.tool-call'));
+    assert.equal(trail.includes('PRIVATE-NOTE'), false); assert.equal(trail.includes('SECRET'), false); assert.ok(trail.includes('/api/v1/projects/:id/sessions'));
 
     // Administration follows the person's role: refused for a member by the route itself, open to an administrator's agent.
     const denied = await refused(a, 'GET', '/api/v1/users'); assert.equal(denied.code, 'FORBIDDEN'); assert.equal(denied.status, 403);
@@ -162,6 +183,7 @@ async function exercise(store: Store) {
     const off = await refused(a, 'POST', '/api/v1/projects/mine/invite-links', {});
     assert.equal(off.code, 'FORBIDDEN'); assert.match(off.message, /administrator has not allowed/);
     assert.match((await refused(boss, 'POST', '/api/v1/approvals/apr_none/act', { action: 'approve' })).message, /administrator has not allowed/);
+    assert.match((await refused(readOnly, 'GET', '/api/v1/projects/mine/invite-links')).message, /administrator has not allowed/, 'a link that lets someone in is not read without the switch');
     await store.putFlagGovernance({ id: 'agents-account-invite', default: 'on', updatedAt: now });
     const on = await call(a, 'call_api', { method: 'POST', path: '/api/v1/projects/mine/invite-links', body: {} });
     assert.doesNotMatch(on.content?.[0]?.text ?? '', /administrator has not allowed/, 'the route itself now answers');

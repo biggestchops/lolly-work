@@ -37,25 +37,56 @@ const starts = (path: string, ...prefixes: string[]) => prefixes.some(prefix => 
 /**
  * What an account agent may do with one route, by the route's own pattern.
  *
- * `never` is the set no switch opens: sign-in and credentials (an agent must not
- * be able to outlive or widen its own invitation), the agent endpoints
- * themselves, and everything outside the versioned API. Reads of the gated
- * groups stay open, so an agent can see an approval or a delivery without the
- * switch that lets it act on one.
+ * `never` is the set no switch opens: sign-in and anything that makes, changes or
+ * hands over a credential (an agent must not be able to outlive or widen its own
+ * invitation), acting as another person, the agent endpoints themselves, and
+ * everything outside the versioned API. The rules go by path segment, not by a
+ * list of routes, so a token or invitation route added under any resource is
+ * covered on the day it is added. Reads of the gated groups stay open, with any
+ * credential in the answer withheld (withholdCredentials), so an agent can see an
+ * approval or a delivery without the switch that lets it act on one.
  */
 export function classifyAccountRoute(method: string, pattern: string): AccountRouteClass {
   if (!pattern.startsWith('/api/v1/')) return 'never';
-  if (starts(pattern, '/api/v1/mcp', '/api/v1/auth', '/api/v1/system/setup')) return 'never';
+  const segments = pattern.split('/').filter(Boolean);
+  const has = (...names: string[]) => segments.some(segment => names.includes(segment));
+  if (starts(pattern, '/api/v1/mcp', '/api/v1/auth', '/api/v1/system/setup', '/api/v1/config/export') || has('view-as')) return 'never';
   const read = method === 'GET';
-  if (starts(pattern, '/api/v1/tokens', '/api/v1/scim/tokens', '/api/v1/me/identities', '/api/v1/me/agents', '/api/v1/me/revoke-sessions', '/api/v1/admin/password-links')) return read ? 'open' : 'never';
-  if (/\/agents(\/|$)/.test(pattern) && !pattern.startsWith('/api/v1/agents/')) return read ? 'open' : 'never';
-  if (/\/users\/:id\/(identities|password)(\/|$)/.test(pattern)) return read ? 'open' : 'never';
+  if (!read && (has('tokens', 'credential', 'credentials', 'identities', 'password', 'password-links', 'passkeys', 'revoke-sessions')
+    || has('agents') && !pattern.startsWith('/api/v1/agents/'))) return 'never';
+  // A link that lets someone in is a credential too, so even reading one waits for the switch.
+  if (has('invite-links') || starts(pattern, '/api/v1/links')) return 'invite';
   if (read) return 'open';
-  if (/^\/api\/v1\/approvals\/:id\/act$/.test(pattern) || /^\/api\/v1\/access-requests\/:id\/(approve|decline)$/.test(pattern)) return 'approve';
-  if (/\/deliveries(\/|$)/.test(pattern)) return 'deliver';
-  if (starts(pattern, '/api/v1/invitations', '/api/v1/links', '/api/v1/collab/invites')
-    || /^\/api\/v1\/projects\/:id\/(invite|invite-links|invitations|members)(\/|$)/.test(pattern)) return 'invite';
+  if (['act', 'approve', 'decline', 'reject'].includes(segments.at(-1)!)) return 'approve';
+  if (has('deliveries')) return 'deliver';
+  if (has('invitations', 'invite', 'invites', 'members', 'people', 'sharing')) return 'invite';
   return 'open';
+}
+
+const CREDENTIAL_KEY = /token|secret|password|bearer|signature|credential|apikey|api_key/i;
+const CREDENTIAL_PARAM = /^(token|sig|signature|key|secret|access_token|x-amz-.*)$/i;
+export const WITHHELD = '[withheld from agents]';
+
+/**
+ * An answer with every credential taken out before an agent sees the text. Some
+ * routes hand their caller a bearer that outlives the call (a job's result token,
+ * a signed download address). A person may hold one; an agent's reach has to end
+ * with its invitation, so a string under a credential-like key is withheld, and so
+ * is a credential-like query parameter inside any address.
+ */
+export function withholdCredentials(value: unknown, depth = 0): unknown {
+  if (depth > 32) return null;
+  if (typeof value === 'string') {
+    if (!/[?&][^=&#\s]+=/.test(value) || value.length > 4096) return value;
+    return value.replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (whole, lead: string, name: string) => CREDENTIAL_PARAM.test(name) ? `${lead}${name}=withheld` : whole);
+  }
+  if (Array.isArray(value)) return value.map(item => withholdCredentials(item, depth + 1));
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    out[key] = CREDENTIAL_KEY.test(key) && (typeof item === 'string' || typeof item === 'number') ? WITHHELD : withholdCredentials(item, depth + 1);
+  }
+  return out;
 }
 
 /** The route a request would reach, by the router's own matching rule. */
@@ -139,8 +170,20 @@ const SWITCH_NAMES: Record<Exclude<AccountRouteClass, 'open' | 'never'>, string>
 
 /** The three account tools. A thrown error carries the code and message the agent is told. */
 export function createAccountTools(d: Dependencies) {
-  return async (standing: Standing, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+  return async (admitted: Standing, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    let standing = admitted;
+    // The invitation was admitted before the request body was read. Look again now,
+    // so a revocation or expiry that landed while the body arrived stops the call
+    // before any route runs.
+    const fresh = await accountAgentStanding(d.store, standing.record);
+    if (!fresh) throw refusal('AGENT_REVOKED', 'Ask the inviter for an active invitation.');
+    standing = fresh;
     const { record, creator } = standing;
+    /** Nothing is handed to an agent whose inviter lost standing while the answer was made. */
+    const stillStanding = async <T>(answer: T): Promise<T> => {
+      if (!await accountAgentStanding(d.store, record)) throw refusal('AGENT_REVOKED', 'Ask the inviter for an active invitation.');
+      return answer;
+    };
     const run = (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: Record<string, unknown>) =>
       d.projectRequest(creator, method, path, body, undefined, record);
     const switches = async () => {
@@ -148,8 +191,8 @@ export function createAccountTools(d: Dependencies) {
       return { approve, deliver, invite };
     };
     if (name === 'read_profile') {
-      const profile = await run('GET', '/api/v1/org-config');
-      return { profile, invitation: { ...safe(record), mayWrite: standing.mayEdit }, mayAct: await switches() };
+      const profile = withholdCredentials(await run('GET', '/api/v1/org-config'));
+      return stillStanding({ profile, invitation: { ...safe(record), mayWrite: standing.mayEdit }, mayAct: await switches() });
     }
     if (name === 'list_api') {
       const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
@@ -161,11 +204,11 @@ export function createAccountTools(d: Dependencies) {
         if (cls !== 'open' && !on[cls]) return [];
         return query && !route.path.toLowerCase().includes(query) ? [] : [{ method: route.method, path: route.path }];
       });
-      return { total: all.length, offset, routes: all.slice(offset, offset + limit) };
+      return stillStanding({ total: all.length, offset, routes: all.slice(offset, offset + limit) });
     }
     if (name !== 'call_api') throw refusal('INVALID_INPUT', 'Unknown tool.');
     const method = String(args.method ?? '');
-    if (!METHODS.has(method) || typeof args.path !== 'string' || !args.path.startsWith('/api/v1/') || /[\u0000- \\]/.test(args.path)) {
+    if (!METHODS.has(method) || typeof args.path !== 'string' || !args.path.startsWith('/api/v1/') || /[\u0000-\u0020\\#]/.test(args.path)) {
       throw refusal('INVALID_INPUT', 'Give a method and a path that starts with /api/v1/.');
     }
     if (args.body !== undefined && (typeof args.body !== 'object' || args.body === null || Array.isArray(args.body))) throw refusal('INVALID_INPUT', 'body must be a JSON object.');
@@ -178,9 +221,7 @@ export function createAccountTools(d: Dependencies) {
     if (method !== 'GET' && !standing.mayEdit) throw refusal('READ_ONLY', 'This invitation only reads. Ask the inviter for an editor invitation.');
     if (cls !== 'open' && !(await switches())[cls]) throw refusal('FORBIDDEN', `An administrator has not allowed agents to act on this: ${SWITCH_NAMES[cls]}.`);
     const result = await run(method as 'GET', `${url.pathname}${url.search}`, method === 'GET' ? undefined : (args.body as Record<string, unknown> | undefined) ?? {});
-    // The inviter may have lost standing while the route ran; an answer is not handed to an agent that no longer has one.
-    if (!await accountAgentStanding(d.store, record)) throw refusal('AGENT_REVOKED', 'Ask the inviter for an active invitation.');
-    return { route: `${route.method} ${route.path}`, result };
+    return stillStanding({ route: `${route.method} ${route.path}`, result: withholdCredentials(result) });
   };
 }
 
