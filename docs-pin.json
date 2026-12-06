@@ -1,7 +1,7 @@
 {
   "version": 1,
   "repository": "https://github.com/lolly-tools/lolly",
-  "commit": "b0433684374b04af6cd697bdf378e0e91509bb59",
+  "commit": "8f2383f3879f942034137238e7d2b8e7c140edf2",
   "manifestSha256": "5e4cbbd29832cce8230762b7b3fb57179308b4def822e89adf2db740a5739c70",
   "files": {
     "account-lifecycle.md": {
@@ -97,7 +97,7 @@
       "source": "docs/work/file-preview.md"
     },
     "governance.md": {
-      "sha256": "b783069b41c1606ee4c76fccf9a62dd5671111d04ffef7e1b7809733e8ccc8ea",
+      "sha256": "9ebd0c6f8e429ba76e94b9e30206ea9a934f413b7e302685b1e05dd4f7c13846",
       "source": "docs/work/governance.md"
     },
     "identity-providers.md": {
