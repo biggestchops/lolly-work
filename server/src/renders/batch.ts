@@ -17,8 +17,11 @@ export const MAX_ROWS = 200;
 export function parseBatchBinding(value: unknown): RenderBatchBinding {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid('bind must be an object');
   const bind = value as Record<string, unknown>;
-  for (const key of Object.keys(bind)) if (!['source', 'query', 'as', 'keyField'].includes(key)) invalid(`unknown bind field: ${key}`);
+  for (const key of Object.keys(bind)) if (!['source', 'sheet', 'query', 'as', 'keyField'].includes(key)) invalid(`unknown bind field: ${key}`);
   if (typeof bind.source !== 'string' || !bind.source || bind.source.length > 2048) invalid('bind.source must be a provider reference');
+  if (bind.sheet !== undefined && !(typeof bind.sheet === 'string' && bind.sheet.length >= 1 && bind.sheet.length <= 200) && !(typeof bind.sheet === 'number' && Number.isSafeInteger(bind.sheet) && bind.sheet >= 0)) {
+    invalid('bind.sheet must be a sheet name or non-negative index');
+  }
   for (const key of ['query', 'as'] as const) {
     const part = bind[key];
     if (part === undefined) continue;
@@ -28,6 +31,7 @@ export function parseBatchBinding(value: unknown): RenderBatchBinding {
   if (bind.keyField !== undefined && (typeof bind.keyField !== 'string' || !bind.keyField || bind.keyField.length > 200)) invalid('bind.keyField must name a column');
   return {
     source: bind.source,
+    ...(bind.sheet !== undefined ? { sheet: bind.sheet as string | number } : {}),
     ...(bind.query ? { query: structuredClone(bind.query) as Record<string, unknown> } : {}),
     ...(bind.as ? { as: structuredClone(bind.as) as Record<string, unknown> } : {}),
     ...(bind.keyField !== undefined ? { keyField: bind.keyField as string } : {}),
@@ -41,8 +45,10 @@ export function rowsFromBinding(rows: Record<string, unknown>[], keyField?: stri
   if (rows.length < 1 || rows.length > MAX_ROWS) bindingError(`data source returned ${rows.length} rows; a render batch takes 1 to ${MAX_ROWS}`);
   const seen = new Set<string>();
   return rows.map((row, index) => {
-    if (keyField === undefined) return { key: `row-${index + 1}`, inputs: row };
-    const { [keyField]: value, ...inputs } = row;
+    const cleanInputs = Object.fromEntries(Object.entries(row).filter(([k]) => !k.startsWith('_')));
+    if (keyField === undefined) return { key: `row-${index + 1}`, inputs: cleanInputs };
+    const value = row[keyField];
+    const { [keyField]: _dropped, ...inputs } = cleanInputs;
     const key = typeof value === 'number' ? String(value) : value;
     if (typeof key !== 'string' || !ROW_KEY.test(key)) bindingError(`data row ${index} has no usable ${keyField}: a key is 1 to 80 letters, digits, underscores or hyphens, starting with a letter or digit`);
     if (seen.has(key)) bindingError(`data row ${index} repeats the key ${key}`);

@@ -155,7 +155,8 @@ export interface LoadedTool {
   manifest: {
     id: string;
     version: string;
-    render: { formats: string[]; width?: number; height?: number };
+    render: { formats: string[]; width?: number; height?: number; video?: { wait?: number; duration?: number; [k: string]: unknown } };
+    export?: { formats?: string[]; [k: string]: unknown };
     /** Optional host.* APIs the hooks call unguarded (engine 1.183+); the fast path preflights them. */
     requires?: string[];
     [k: string]: unknown;
@@ -229,6 +230,28 @@ export interface EngineApi {
    *  engine would self-sign ephemerally, but the control plane always passes its
    *  configured signer. plans/17 §16. */
   embedC2pa(bytes: Uint8Array, format: string, opts: C2paEmbedOptions): Promise<Uint8Array>;
+  verifyC2pa(bytes: Uint8Array, formatOrOpts?: string | Record<string, unknown>): Promise<{
+    found: boolean;
+    state: 'valid' | 'invalid' | 'none';
+    madeWithLolly: boolean;
+    format: string | null;
+    [k: string]: unknown;
+  }>;
+  videoProvenanceTags(meta?: Record<string, unknown> | null, date?: Date): VideoProvenanceTags;
+  embedMp4Meta(bytes: Uint8Array, tags: VideoProvenanceTags): Uint8Array;
+  embedWebmMeta(bytes: Uint8Array, tags: VideoProvenanceTags): Uint8Array;
+}
+
+export interface VideoProvenanceTags {
+  title: string;
+  artist: string;
+  date: string;
+  comment: string;
+  encoder: string;
+  encodedBy: string;
+  publisher: string;
+  description?: string;
+  copyright?: string;
 }
 
 /** The subset of the engine's EmbedOptions the render plane sets. */

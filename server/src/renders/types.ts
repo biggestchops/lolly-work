@@ -124,6 +124,7 @@ export interface RenderQueueEntry { toolId: string; queued: number; oldestClaima
  *  `keyField` names the column that holds each row's key and is not an input. */
 export interface RenderBatchBinding {
   source: string;
+  sheet?: string | number;
   query?: Record<string, unknown>;
   as?: Record<string, unknown>;
   keyField?: string;

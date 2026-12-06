@@ -275,14 +275,21 @@ import { renderOutputTokens } from '../renders/output-token.ts';
 import { callbackUrlAllowed } from '../automation/callback-policy.ts';
 import { RenderResourceError, type RenderSpec } from '../renders/types.ts';
 import { createHostedAssetResolver, optimizeHostedAsset, type HostedAssetResult, type HostedProviderRef } from '../catalog/providers/asset-resolver.ts';
-import { resolveBindingRows, type DataBinding } from '../automation/bindings.ts';
+import { resolveBindingRows, type BindingResolverDeps, type DataBinding } from '../automation/bindings.ts';
+import { createDataSourceDriver } from '../data-sources/registry.ts';
+import { dataSourceExposedTo, type ConfigDataSource } from '../data-sources/types.ts';
+import { dispatchDueDeliveries, startDeliveryScheduler, type DeliveryScheduler } from '../delivery/scheduler.ts';
+import { readCmpBrief } from '../campaigns/cmp-brief.ts';
+import { loadReleasePacket } from '../campaigns/packet.ts';
+import { registerCampaignRoutes, type CampaignCaller, type CampaignService } from '../campaigns/routes.ts';
+import { registerTriggerRoutes } from '../triggers/routes.ts';
 import { resolveC2paSigner } from '../render/c2pa-signer.ts';
 import { CATALOG_INDEX_REL, CATALOG_PUBLIC_KEY_ROUTE, CATALOG_SIG_REL, callerCanSeeTool, createCatalogSigning, toolDirectoryDigests, type CatalogCaller, type InstanceTool } from '../catalog/signing.ts';
 import { publicCard, shellStubFor } from '../shell/share-cards.ts';
 import { addressedToolArt, isToolKeyedCatalogPath, servedToolSidecar, toolArtAddress } from '../catalog/tool-sidecars.ts';
 import type { ProvenanceDoc, ProvenanceIngredient } from '../render/provenance.ts';
 import type { Profile } from '../render/contract.ts';
-import { ScryptBusyError, hashPassword, randomId, sameString, scryptQueueFull, sealSecret, secretFingerprint, sha256Hex, verifyPassword } from '../lib/crypto.ts';
+import { ScryptBusyError, hashPassword, openSecret, randomId, sameString, scryptQueueFull, sealSecret, secretFingerprint, sha256Hex, verifyPassword } from '../lib/crypto.ts';
 import { demoLandingHtml } from '../lib/demo-landing.ts';
 import { sanitizeEvent, summarize, type RawEvent } from '../telemetry/ingest.ts';
 import { targetedMessages, type Message } from '../inbox/target.ts';
@@ -422,6 +429,12 @@ export interface AppDeps {
   /** Test/deployment injection for config-managed destination credentials.
    *  Production defaults to each destination's credentialRef environment var. */
   destinationSecrets?: ReadonlyMap<string, string>;
+  /** Test/deployment injection for live data source credentials. */
+  dataSourceSecrets?: ReadonlyMap<string, string>;
+  /** Explicit host ownership: main.ts starts/stops this scheduler; function hosts cron dispatch-due. */
+  onDeliveryScheduler?: (scheduler: DeliveryScheduler) => void;
+  /** Optional clock override for deterministic scheduling and webhook tests. */
+  now?: () => Date;
   /** Explicit host ownership: main.ts starts/stops this runner; function hosts
    * omit the callback and cannot accept work they cannot reliably execute. */
   onRenderRunner?: (runner: RenderRunner) => void;
@@ -1147,6 +1160,16 @@ export function buildApp(deps: AppDeps): App {
       return value ? [[destination.id, value] as const] : [];
     }),
   );
+  const dataSourcesById = new Map<string, ConfigDataSource>(
+    (config.dataSources ?? []).map((ds) => [ds.id, ds]),
+  );
+  const dataSourceSecrets = deps.dataSourceSecrets ?? new Map(
+    (config.dataSources ?? []).flatMap((ds) => {
+      const value = process.env[ds.credentialRef];
+      return value ? [[ds.id, value] as const] : [];
+    }),
+  );
+  const appNow = () => (deps.now ? deps.now() : new Date());
 
   // ── hosted asset-provider rung (plans/39 §6) ─────────────────────────────
   // cms://<provider-id>/<remote-id> is resolved by the SAME driver and stored
@@ -4239,10 +4262,15 @@ export function buildApp(deps: AppDeps): App {
     createdAt: delivery.createdAt,
     updatedAt: delivery.updatedAt,
     deliveredAt: delivery.deliveredAt ?? null,
+    deliverNotBefore: delivery.deliverNotBefore ?? null,
+    packetSha256: delivery.packetSha256 ?? null,
+    campaignId: delivery.campaignId ?? null,
+    editionId: delivery.editionId ?? null,
   });
 
-  const runDelivery = async (delivery: DeliveryRecord, supplied?: Uint8Array): Promise<DeliveryRecord> => {
-    let started = await store.claimDelivery(delivery);
+  const runDelivery = async (delivery: DeliveryRecord, supplied?: Uint8Array, nowOverride?: string): Promise<DeliveryRecord> => {
+    const claimAt = nowOverride ?? appNow().toISOString();
+    let started = await store.claimDelivery(delivery, claimAt);
     if (!started) return (await store.getDelivery(delivery.id, delivery.principal)) ?? delivery;
     try {
       const destination = deliveryDestinations.get(delivery.destinationId);
@@ -4259,6 +4287,9 @@ export function buildApp(deps: AppDeps): App {
       if (bytes.byteLength !== delivery.size || sha256Hex(bytes) !== delivery.sha256) {
         throw new Error('delivery source bytes no longer match the immutable digest');
       }
+      const packet = delivery.packetBlobKey && delivery.packetSha256
+        ? await loadReleasePacket(blobs, delivery.packetBlobKey, delivery.packetSha256)
+        : undefined;
       const authorize = () => assertProjectDeliveryAccess(delivery, destination, { config, store, access: projectAccessOf });
       await authorize();
       if (delivery.projectSource && config.submit.scanHook) {
@@ -4275,7 +4306,7 @@ export function buildApp(deps: AppDeps): App {
         deliveryId: delivery.id,
         progress: started.providerProgress,
         checkpoint: async (progress) => {
-          started = { ...started!, providerProgress: progress, updatedAt: new Date().toISOString() };
+          started = { ...started!, providerProgress: progress, updatedAt: appNow().toISOString() };
           await store.putDelivery(started);
         },
         authorize,
@@ -4284,8 +4315,9 @@ export function buildApp(deps: AppDeps): App {
         format: delivery.format,
         contentType: delivery.contentType,
         sha256: delivery.sha256,
+        ...(packet ? { packet } : {}),
       });
-      const now = new Date().toISOString();
+      const now = appNow().toISOString();
       const delivered: DeliveryRecord = {
         ...started,
         state: 'delivered',
@@ -4305,7 +4337,27 @@ export function buildApp(deps: AppDeps): App {
         size: delivery.size,
         sha256: delivery.sha256,
         transformation: receipt.transformation,
+        ...(delivery.campaignId ? { campaignId: delivery.campaignId } : {}),
       });
+      if (delivery.campaignId && delivery.editionId && delivery.sourceRenderId) {
+        try {
+          const edCells = await store.listCampaignCells(delivery.editionId);
+          for (const cell of edCells) {
+            if (cell.renderId !== delivery.sourceRenderId || !cell.bindingSourceId || !cell.bindingRecordKey) continue;
+            const match = /^(sheets|airtable):\/\/([^/]+)\/(.*)$/.exec(cell.bindingSourceId);
+            if (!match) continue;
+            const ds = dataSourcesById.get(match[2]!);
+            if (!ds || ds.enabled === false || !ds.options?.writeback) continue;
+            const driver = createDataSourceDriver(ds, dataSourceSecrets.get(ds.id), fetchImpl);
+            await driver.writeBack?.(match[3]!, [{
+              recordKey: cell.bindingRecordKey,
+              status: 'delivered',
+              ...(receipt.url ? { url: receipt.url } : {}),
+              sha256: delivery.sha256,
+            }]);
+          }
+        } catch { /* best-effort writeback never rolls back an already-delivered receipt */ }
+      }
       return delivered;
     } catch (error) {
       const failed: DeliveryRecord = {
@@ -4327,6 +4379,7 @@ export function buildApp(deps: AppDeps): App {
     }
   };
 
+  let campaignService: CampaignService | null = null;
   const brandPages = createBrandPages({ config, store, blobs, notifier, audit, memberOf, serviceAccountOf, requireAction });
   const brandEdits = createBrandEdits({ config, store, blobs, brand, notifier, audit, memberOf, serviceAccountOf, requireAction });
   onBrandEditState = brandEdits.noteState;
@@ -4342,7 +4395,13 @@ export function buildApp(deps: AppDeps): App {
     if (delivery.state !== 'awaiting-approval') return true;
     let settled: DeliveryRecord;
     if (approval.state === 'approved') {
-      settled = await runDelivery(delivery);
+      const nowIso = appNow().toISOString();
+      if (delivery.deliverNotBefore && Date.parse(delivery.deliverNotBefore) > Date.parse(nowIso)) {
+        settled = { ...delivery, state: 'queued', updatedAt: nowIso };
+        await store.putDelivery(settled);
+      } else {
+        settled = await runDelivery(delivery, undefined, nowIso);
+      }
     } else {
       const state = approval.state === 'withdrawn' ? 'cancelled' : 'rejected';
       settled = {
@@ -4418,6 +4477,14 @@ export function buildApp(deps: AppDeps): App {
     }
     const maxBytes = Math.min(config.delivery.maxBytes, destination.maxBytes ?? config.delivery.maxBytes);
     const query = ctx.url.searchParams;
+    let deliverNotBefore: string | undefined;
+    const rawNotBefore = query.get('deliverNotBefore')?.trim();
+    if (rawNotBefore) {
+      if (!Number.isFinite(Date.parse(rawNotBefore))) {
+        return sendError(res, 400, 'INVALID_INPUT', 'deliverNotBefore must be a valid ISO-8601 timestamp');
+      }
+      deliverNotBefore = new Date(Date.parse(rawNotBefore)).toISOString();
+    }
     const selectingProject = ['projectId', 'fileId', 'checksum'].some(key => query.has(key));
     let projectInput: Awaited<ReturnType<typeof projectSubmissionInput>> = null;
     let bytes: Buffer, name: string, format: string, mime: string;
@@ -4489,6 +4556,7 @@ export function buildApp(deps: AppDeps): App {
       attempt: 0,
       ...(approvalId ? { approvalId } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(deliverNotBefore ? { deliverNotBefore } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -4557,7 +4625,12 @@ export function buildApp(deps: AppDeps): App {
         location: `/api/v1/deliveries/${id}`, 'cache-control': 'private, no-store',
       });
     }
-    const completed = await runDelivery(delivery, bytes);
+    if (deliverNotBefore && Date.parse(deliverNotBefore) > Date.parse(now)) {
+      return sendJson(res, 202, deliveryWire(delivery), {
+        location: `/api/v1/deliveries/${id}`, 'cache-control': 'private, no-store',
+      });
+    }
+    const completed = await runDelivery(delivery, bytes, now);
     if (completed.state === 'failed') {
       return sendError(res, 502, 'DELIVERY_FAILED', completed.error ?? 'delivery failed', { delivery: deliveryWire(completed) });
     }
@@ -4608,11 +4681,19 @@ export function buildApp(deps: AppDeps): App {
       destinationId?: unknown;
       name?: unknown;
       format?: unknown;
+      deliverNotBefore?: unknown;
     } | null;
     const destinationId = typeof body?.destinationId === 'string' ? body.destinationId.trim() : '';
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (!destinationId || !name || name.length > 200) {
       return sendError(res, 400, 'INVALID_INPUT', 'destinationId and name (1-200 characters) are required');
+    }
+    let deliverNotBefore: string | undefined;
+    if (body?.deliverNotBefore !== undefined && body.deliverNotBefore !== null) {
+      if (typeof body.deliverNotBefore !== 'string' || !Number.isFinite(Date.parse(body.deliverNotBefore))) {
+        return sendError(res, 400, 'INVALID_INPUT', 'deliverNotBefore must be a valid ISO-8601 timestamp');
+      }
+      deliverNotBefore = new Date(Date.parse(body.deliverNotBefore)).toISOString();
     }
     const user = await requireAction(req, res, 'delivery.create', [`destination:${destinationId}`, '*']);
     if (!user) return;
@@ -4693,7 +4774,7 @@ export function buildApp(deps: AppDeps): App {
 
     const id = `del_${randomId(16)}`;
     const approvalId = approvalChain ? `apr_${randomId(8)}` : undefined;
-    const now = new Date().toISOString();
+    const now = appNow().toISOString();
     const delivery: DeliveryRecord = {
       id,
       principal,
@@ -4713,6 +4794,7 @@ export function buildApp(deps: AppDeps): App {
       ...(idempotencyKey ? { idempotencyKey } : {}),
       createdAt: now,
       updatedAt: now,
+      ...(deliverNotBefore ? { deliverNotBefore } : {}),
     };
     try {
       await store.putDelivery(delivery);
@@ -4773,7 +4855,12 @@ export function buildApp(deps: AppDeps): App {
         location: `/api/v1/deliveries/${id}`, 'cache-control': 'private, no-store',
       });
     }
-    const completed = await runDelivery(delivery, bytes);
+    if (deliverNotBefore && Date.parse(deliverNotBefore) > Date.parse(now)) {
+      return sendJson(res, 202, deliveryWire(delivery), {
+        location: `/api/v1/deliveries/${id}`, 'cache-control': 'private, no-store',
+      });
+    }
+    const completed = await runDelivery(delivery, bytes, now);
     if (completed.state === 'failed') {
       return sendError(res, 502, 'DELIVERY_FAILED', completed.error ?? 'delivery failed', { delivery: deliveryWire(completed) });
     }
@@ -4830,6 +4917,35 @@ export function buildApp(deps: AppDeps): App {
       return sendError(res, 502, 'DELIVERY_FAILED', completed.error ?? 'delivery failed', { delivery: deliveryWire(completed) });
     }
     sendJson(res, 200, deliveryWire(completed), { 'cache-control': 'private, no-store' });
+  });
+
+  const deliveryScheduler = startDeliveryScheduler({
+    store,
+    runDelivery,
+    now: appNow,
+    intervalMs: deps.backgroundPollMs ?? 0,
+  });
+  deps.onDeliveryScheduler?.(deliveryScheduler);
+
+  router.add('POST', '/api/v1/deliveries/dispatch-due', async (req, res) => {
+    const user = await requireDeliveryActor(req, res);
+    if (!user) return;
+    const body = ((await readJson(req, JSON_BODY_CONTROL_BYTES)) ?? {}) as { limit?: unknown };
+    let limit = 25;
+    if (body && typeof body === 'object' && body.limit !== undefined) {
+      const n = Number(body.limit);
+      if (!Number.isInteger(n) || n < 1 || n > 100) {
+        return sendError(res, 400, 'INVALID_INPUT', 'limit must be an integer from 1 to 100');
+      }
+      limit = n;
+    }
+    const summary = await dispatchDueDeliveries({ store, runDelivery, now: appNow, limit });
+    sendJson(res, 200, {
+      checked: summary.checked,
+      delivered: summary.delivered,
+      failed: summary.failed,
+      deliveries: summary.deliveries.map(deliveryWire),
+    }, { 'cache-control': 'private, no-store' });
   });
 
   // ── service tokens (plans/35 wave 2) ──────────────────────────────────────
@@ -7019,7 +7135,7 @@ export function buildApp(deps: AppDeps): App {
     // skipped rather than doubled up.
     const wasDomainSubject = isTerminal(next.state)
       ? (await settleAssetSubmission(next, user.id) || await settleDeliveryApproval(next, user.id) || await brandPages.settleApproval(next, user.id) || await brandEdits.settleApproval(next, user.id)
-        || await companyProfiles.settleApproval(next, user.id) || await companyKits.settleApproval(next))
+        || await companyProfiles.settleApproval(next, user.id) || await companyKits.settleApproval(next) || (campaignService ? await campaignService.settleSliceApproval(next, user.id) : false))
       : false;
     if (isTerminal(next.state) && !wasDomainSubject) {
       await store.putMessage({
@@ -7084,6 +7200,7 @@ export function buildApp(deps: AppDeps): App {
     await brandEdits.settleApproval(next, user.id);
     await companyProfiles.settleApproval(next, user.id);
     await companyKits.settleApproval(next);
+    await campaignService?.settleSliceApproval(next, user.id);
     sendJson(res, 200, serializeApproval(next, user.id, undefined, await actorsMap()));
   });
 
@@ -12557,6 +12674,19 @@ export function buildApp(deps: AppDeps): App {
     partnerRightsMode: async () => (await partnerRightsReady).mode,
     runner: () => ({ concurrency: durableRenders.concurrency, leaseMs: durableRenders.leaseMs, timeoutMs: durableRenders.timeoutMs }),
   });
+  const bindingResolverFor = (groups: string[]): BindingResolverDeps => ({
+    resolveAsset: hostedAssetResolverFor(groups),
+    resolveDataSource: async (provider, sourceId, target, query) => {
+      const ds = dataSourcesById.get(sourceId);
+      if (!ds || !dataSourceExposedTo(ds, groups)) return null;
+      const expectedKind = provider === 'sheets' ? 'google-sheets' : 'airtable';
+      if (ds.kind !== expectedKind) return null;
+      const driver = createDataSourceDriver(ds, dataSourceSecrets.get(ds.id), fetchImpl);
+      return driver.readRows(target, query);
+    },
+    now: appNow,
+  });
+
   const durable = registerRenderRoutes(router, {
     store, blobs,
     authenticate: async (req) => {
@@ -12571,12 +12701,137 @@ export function buildApp(deps: AppDeps): App {
     callbacksChanged: () => automationJobs.sendCallbacks(),
     resolveBinding: async (principal, request, binding) => {
       const caller = await currentRenderCaller(principal, request);
-      return resolveBindingRows(binding, hostedAssetResolverFor(caller.groups));
+      return resolveBindingRows(binding, bindingResolverFor(caller.groups));
     },
     outputTokenPrincipal: renderTokens.principal,
     chargeRenders,
   });
   deps.onRenderRunner?.(durableRenders);
+
+  const resolveActivePrincipal = async (principal: string): Promise<CampaignCaller | null> => {
+    if (principal.startsWith('user:')) {
+      const user = await store.getUser(principal.slice(5));
+      if (!user || user.disabledAt) return null;
+      return { user, principal, groups: user.groups };
+    }
+    if (principal.startsWith('service:svc_')) {
+      const id = principal.slice('service:svc_'.length);
+      const token = await store.getApiToken(id);
+      if (!token || !credentialActive(token, config.policy.serviceTokens.allowLegacyUnbounded)) return null;
+      const user = serviceAccountFor(token);
+      return { user, principal, groups: user.groups };
+    }
+    return null;
+  };
+
+  campaignService = registerCampaignRoutes(router, {
+    store,
+    blobs,
+    baseUrl: config.instance.baseUrl,
+    maxDeliveryBytes: config.delivery.maxBytes,
+    linkSecret: secrets.link,
+    linkVerifySecrets: linkKeys(secrets),
+    authenticate: async (req) => {
+      const caller = await automationCaller(req);
+      return caller?.user ? { user: caller.user, principal: caller.principal, groups: caller.groups } : null;
+    },
+    resolveCallerByPrincipal: resolveActivePrincipal,
+    durableRenders: durable,
+    bindingResolverFor,
+    readCmpBrief: async (ref, groups) => {
+      await providersReady;
+      if (ref.destinationId) {
+        const dest = deliveryDestinations.get(ref.destinationId);
+        if (!dest || dest.kind !== 'optimizely-cmp' || dest.enabled !== true) {
+          throw new Error('optimizely-cmp delivery destination is not available');
+        }
+        return readCmpBrief({
+          providerId: `dest:${dest.id}`,
+          baseUrl: typeof dest.options.baseUrl === 'string' ? dest.options.baseUrl : undefined,
+          tokenUrl: typeof dest.options.tokenUrl === 'string' ? dest.options.tokenUrl : undefined,
+          secret: deliverySecrets.get(dest.id),
+          campaignId: ref.campaignId,
+          taskId: ref.taskId,
+          fetchImpl,
+          now: appNow,
+        });
+      }
+      const providers = await store.listProviders({ includeFragment: false });
+      const cmpProv = ref.providerId
+        ? providers.find((p) => p.id === ref.providerId && p.kind === 'optimizely-cmp')
+        : providers.find((p) => p.kind === 'optimizely-cmp' && p.enabled);
+      if (cmpProv && cmpProv.enabled && callerSeesProvider(cmpProv, groups)) {
+        const secret = cmpProv.managedBy === 'config'
+          ? configSecrets.get(cmpProv.id)
+          : cmpProv.credentialCiphertext && secrets.credential
+            ? openSecret(cmpProv.credentialCiphertext, secrets.credential, `provider:${cmpProv.id}`)
+            : undefined;
+        return readCmpBrief({
+          providerId: cmpProv.id,
+          baseUrl: typeof cmpProv.options?.baseUrl === 'string' ? cmpProv.options.baseUrl : undefined,
+          tokenUrl: typeof cmpProv.options?.tokenUrl === 'string' ? cmpProv.options.tokenUrl : undefined,
+          secret,
+          campaignId: ref.campaignId,
+          taskId: ref.taskId,
+          fetchImpl: providerFetch,
+          now: appNow,
+        });
+      }
+      const fallbackDest = [...deliveryDestinations.values()].find((d) => d.kind === 'optimizely-cmp' && d.enabled === true);
+      if (fallbackDest) {
+        return readCmpBrief({
+          providerId: `dest:${fallbackDest.id}`,
+          baseUrl: typeof fallbackDest.options.baseUrl === 'string' ? fallbackDest.options.baseUrl : undefined,
+          tokenUrl: typeof fallbackDest.options.tokenUrl === 'string' ? fallbackDest.options.tokenUrl : undefined,
+          secret: deliverySecrets.get(fallbackDest.id),
+          campaignId: ref.campaignId,
+          taskId: ref.taskId,
+          fetchImpl,
+          now: appNow,
+        });
+      }
+      throw new Error('no enabled optimizely-cmp provider or destination is available');
+    },
+    declaredToolInputIds: async (toolId) => {
+      const list = await readToolManifestInputs(toolId);
+      return list ? new Set(list.map((i) => String(i.id))) : null;
+    },
+    destinations: deliveryDestinations,
+    destinationSecrets: deliverySecrets,
+    runDelivery,
+    deliveryWire,
+    approvalAskingToken: (req) => approvalAskingToken(req),
+    audit: async (principal, action, subject, facts) => { await audit(principal, action, subject, facts); },
+    now: appNow,
+  });
+
+  registerTriggerRoutes(router, {
+    store,
+    masterSecret: secrets.credential ?? secrets.session,
+    requireAdmin: (req, res) => requireAction(req, res, 'policy.edit'),
+    verifyBoundPrincipal: async (principal, actor) => {
+      if (principal !== `user:${actor.id}` && actor.role !== 'owner') {
+        return { ok: false, status: 403, code: 'FORBIDDEN', message: 'only an owner may bind a trigger to another principal' };
+      }
+      const resolved = await resolveActivePrincipal(principal);
+      if (!resolved) {
+        return { ok: false, status: 400, code: 'INVALID_PRINCIPAL', message: 'bound principal does not exist or is inactive' };
+      }
+      return { ok: true };
+    },
+    authorizePrincipalRender: async (principal, request) => { await currentRenderCaller(principal, request); },
+    validatePrincipalRender: validateRenderRequest,
+    resolveBindingForPrincipal: async (principal, request, binding) => {
+      const caller = await currentRenderCaller(principal, request);
+      return resolveBindingRows(binding, bindingResolverFor(caller.groups));
+    },
+    chargeRenders,
+    ...(deps.onRenderRunner ? { kickRenders: () => durableRenders.kick() } : {}),
+    durableRenders: durable,
+    campaigns: campaignService,
+    audit: async (principal, action, subject, facts) => { await audit(principal, action, subject, facts); },
+    now: appNow,
+  });
   registerRenderApi(router, {
     prepared: renderApi, config: config.renderApi, baseUrl: config.instance.baseUrl, store, blobs,
     tokenPrincipal: async (req) => { const token = await presentedServiceToken(req); return token ? `service:${token.user.id}` : null; },
@@ -13048,7 +13303,7 @@ export function buildApp(deps: AppDeps): App {
     try {
       rows = Array.isArray(body.rows)
         ? body.rows as Array<Record<string, unknown>>
-        : await resolveBindingRows(body.bind as DataBinding, hostedAssetResolverFor(caller.groups));
+        : await resolveBindingRows(body.bind as DataBinding, bindingResolverFor(caller.groups));
     } catch (e) {
       return sendError(res, 400, 'DATA_BINDING_ERROR', (e as Error).message);
     }

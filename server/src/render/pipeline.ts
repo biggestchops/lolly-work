@@ -26,7 +26,7 @@ import { loadEngine } from './contract.ts';
 import type { ToolOverlay, ParamViolation } from '../policy/overlay.ts';
 import { checkParams, lockedValues } from '../policy/overlay.ts';
 import { policyVersionOf } from '../policy/org-config.ts';
-import { renderViaWorker, rasteriseViaWorker, WorkerError, type WorkerConfig } from './worker-client.ts';
+import { renderViaWorker, rasteriseViaWorker, renderMotion, WorkerError, type WorkerConfig } from './worker-client.ts';
 import type { LoadedSigner } from './c2pa-signer.ts';
 import { renderCacheKey } from './cache-key.ts';
 import { sha256Hex } from '../lib/crypto.ts';
@@ -40,13 +40,16 @@ import { ASSET_SCAN_MAX_DEPTH, ASSET_SCAN_MAX_NODES, AssetScanBoundExceeded, ref
 import { createVmHookExecutor } from './vm-hooks.ts';
 import { parseHostedProviderRef, type HostedAssetResult, type HostedProviderRef } from '../catalog/providers/asset-resolver.ts';
 import {
-  addPngProvenance, collectCatalogRefs, embedSvgProvenance, provenanceDoc,
+  addPngProvenance, collectCatalogRefs, embedSvgProvenance, embedVideoProvenance, provenanceDoc, videoProvenanceTagsFor,
   type ProvenanceDoc, type ProvenanceIngredient,
 } from './provenance.ts';
 
 // The format ceiling lives in capabilities.ts (shared with org-config's
 // advertisement - plans/23 §3.A); re-exported so render callers keep one import.
-export { RENDER_TIER, WORKER_RASTER_FORMATS, renderCapabilities, type RenderFormat, type RenderCapabilities } from './capabilities.ts';
+export {
+  RENDER_TIER, WORKER_RASTER_FORMATS, WORKER_MOTION_FORMATS, renderCapabilities,
+  type TierFormat, type RasterFormat, type MotionFormat, type RenderFormat, type RenderCapabilities,
+} from './capabilities.ts';
 import { isSvgTemplate, renderCapabilities } from './capabilities.ts';
 import { loadToolOrRefuse, ToolLoadRefusal } from './tool-load.ts';
 import { isPublishedTemplateRef, templateOverlay, templateSeed, type RenderTemplate } from '../catalog/templates.ts';
@@ -199,6 +202,8 @@ export interface RenderRequest {
    *  `enforce.watermark: 'never'` still turns it off, and under `until-approved` an
    *  approved match does too. */
   watermarkPreview?: boolean;
+  /** Skip embedding descriptive container tags on video exports when requested. */
+  stripMetadata?: boolean;
   /** Whose reach the files are drawn under, when not the principal's: a
    *  signed tool link a partner made renders with no principal and draws only
    *  what its maker may draw now (plans/82 M4). */
@@ -446,6 +451,11 @@ async function renderCandidate(deps: RenderDeps, req: RenderRequest): Promise<Re
   // 'jpeg' is the same format as 'jpg' everywhere downstream (the worker
   // normalises too) - fold it before the gate so both spellings behave alike.
   const format = req.format.toLowerCase() === 'jpeg' ? 'jpg' : req.format.toLowerCase();
+  const isMotion = format === 'mp4' || format === 'webm';
+  if (isMotion && (!deps.worker || LEGACY_RESVG)) {
+    throw new RenderError('WORKER_NOT_CONFIGURED', 501,
+      `Format "${req.format}" needs the Chromium render worker, and this deployment does not run one.`);
+  }
   // Capability gate: the SAME function that fills org_config's render block
   // (plans/23 §3.A), so what shells are offered and what this gate accepts can
   // never drift. A worker widens the set (plans/22 §6.3); the legacy-resvg
@@ -503,10 +513,24 @@ async function renderCandidate(deps: RenderDeps, req: RenderRequest): Promise<Re
   // template text says nothing. Decision applied AFTER policy/baking below.
   const hooked = !!tool.hooksSource && !deps.config.render.allowHooksInFastPath;
   const htmlLayout = !tool.hooksSource && !isSvgTemplate(tool.template);
-  const inWorker = hooked || (htmlLayout && !!deps.worker);
+  const inWorker = isMotion || hooked || (htmlLayout && !!deps.worker);
 
   // Parse the shared URL-mode query (unpacking a packed z= first).
   const expanded = vectorFieldParams(await engine.expandQuery(req.query), tool.manifest);
+  const motionQueryParams: Record<string, string> = {};
+  if (isMotion) {
+    const rawParams = new URLSearchParams(expanded);
+    for (const key of ['fps', 'seconds', 'wait', 'codec', 'vq', 'hdr', 'depth', 'cuts', 'motionblur', 'seqrange', 'ds', '_themes', 's'] as const) {
+      const val = rawParams.get(key);
+      if (val !== null) motionQueryParams[key] = val;
+    }
+    if (motionQueryParams.seconds !== undefined) {
+      const sec = Number(motionQueryParams.seconds);
+      if (!Number.isFinite(sec) || sec <= 0 || sec > 120) {
+        throw new RenderError('INVALID_INPUT', 422, 'Motion duration must be greater than 0 and at most 120 seconds.');
+      }
+    }
+  }
   const st = engine.parseUrlState(expanded, tool.manifest);
   const template = await renderTemplateFor(deps, expanded, req.toolId);
   // Templates only (programmes/templates-only.ts): the render must start from one of
@@ -662,6 +686,8 @@ async function renderCandidate(deps: RenderDeps, req: RenderRequest): Promise<Re
       ...(partner && deps.signer ? { partner } : {}),
       // What the caller may draw: a withdrawn choice or mark moves the key.
       ...(gate ? { assets: gate.revision } : {}),
+      ...(isMotion && Object.keys(motionQueryParams).length ? { motionQuery: motionQueryParams } : {}),
+      ...(req.stripMetadata ? { stripMetadata: true } : {}),
       worker: deps.worker ? evidenceHash(deps.worker.url) : null,
       signer: deps.signer ? evidenceHash({ chain: deps.signer.chain.map((cert) => sha256Hex(cert)), claimGenerator: deps.signer.claimGenerator }) : null },
   });
@@ -677,167 +703,237 @@ async function renderCandidate(deps: RenderDeps, req: RenderRequest): Promise<Re
   // otherwise the in-process jsdom fast path. Both converge on an SVG string post-processed
   // identically below (watermark → provenance → raster).
   let workerEvidence: import('./worker-client.ts').WorkerEvidence | undefined;
-  let svgStr: string;
   let runtimeEvidence: RenderEvidence['runtime'];
   let productionInputs: Record<string, string> | undefined;
-  if (inWorker) {
-    if (!deps.worker) {
-      throw new RenderError('HOOKED_TOOL_NEEDS_CHROMIUM', 501,
-        `Tool "${req.toolId}" ships hooks; the in-process render path runs hook-less tools only ` +
-        `(set render.allowHooksInFastPath for a curated pack, or configure render.worker.url + ` +
-        `LW_RENDER_WORKER_SECRET for the Chromium worker - see docs/configuration.md)`);
-    }
+  let provenance: ProvenanceDoc | undefined;
+  let brandReport: Awaited<ReturnType<typeof finishRuleReport>>;
+  let sourceObserved = true;
+  let out: CacheEntry;
+
+  if (isMotion) {
+    let motionOut: { bytes: Uint8Array; mime: string };
     try {
       const model = engine.buildInputModel(tool.manifest, { profile: { ...req.profile }, initial: bakedValues });
       const boundValues = Object.fromEntries(model
         .filter(input => input.bindToProfile).map(input => [input.id, input.value]));
-      const readable = workerQuery(engine, model, { ...boundValues, ...bakedValues,
+      const readable = workerQuery(engine, model, { ...boundValues, ...bakedValues, ...motionQueryParams,
         ...(pxW ? { width: st.width } : {}), ...(pxH ? { height: st.height } : {}),
         ...(st.unit ? { unit: st.unit } : {}), ...(st.dpi ? { dpi: st.dpi } : {}),
       }, deps.config.instance.baseUrl, deps.workerFiles);
       const packed = readable.length > 4096 ? await engine.packQuery(readable) : null;
       const query = packed && packed.length + 2 < readable.length ? `z=${packed}` : readable;
-      // The worker navigates through ordinary HTTP servers/proxies. Bound the
-      // navigation before handing it off, including an incompressible document.
       if (Buffer.byteLength(query) > 8 * 1024) {
         throw new RenderError('RENDER_INPUT_TOO_LARGE', 413, 'document exceeds the browser navigation budget after packing');
       }
+      const maxDurationSec = production?.contract.profile === 'lolly/production-motion-v1'
+        ? Math.min(120, Math.max(1, Math.ceil(production.contract.motion.seconds + production.contract.motion.secondsTolerance)))
+        : 120;
       req.signal?.throwIfAborted();
-      svgStr = await renderViaWorker(deps.worker, {
+      motionOut = await renderMotion(deps.worker!, {
         ...(deps.workerReadToken ? { readToken: deps.workerReadToken } : {}),
         ...(deps.brandRevision ? { brandRevision: deps.brandRevision } : {}),
         ...(production || deps.managedRules ? { evidence: true, inputIds } : {}),
         toolId: req.toolId,
         query,
         overrides: {},
-        format: 'svg',
+        format: format as 'mp4' | 'webm',
+        watermark,
+        maxDurationSec,
         profile: req.profile,
-      }, { signal: req.signal, ...(req.deadlineAt ? { deadlineAt: req.deadlineAt } : {}), onEvidence: value => { workerEvidence = value; productionInputs = value.inputs; } });
+      }, {
+        signal: req.signal,
+        ...(req.deadlineAt ? { deadlineAt: req.deadlineAt } : {}),
+        onEvidence: value => { workerEvidence = value; productionInputs = value.inputs; },
+      });
     } catch (e) {
       if (e instanceof WorkerError) throw renderErrorFromWorker(e);
       throw e;
     }
-  } else {
-    try {
-      svgStr = await withRenderHost({ pack, profile: req.profile, hostedResolver,
-        ...(observer ? { observeCatalogAsset: (asset, bytes) => observer.observe('catalog', asset, bytes) } : {}),
-        ...(hostGate ? { assetGate: hostGate } : {}),
-      }, async (dom, host) => {
-        req.signal?.throwIfAborted();
-        // Manifest `requires` (engine 1.183): the optional host.* APIs the hooks
-        // call unguarded. The engine refuses the mount when one is absent; say so
-        // as a 501 with the API named, like the hooked-tool refusal, instead of a
-        // bare 500. The work host carries tokens (when the pack has them) and
-        // color; text, compose, audio and the device APIs live in the Chromium
-        // worker's shell, so the fix is the worker, not a config flag.
-        // (Mirrors core's `missingRequires`; the root `@lolly-tools/core` entry
-        // pulls DOM-typed modules this Node-only program cannot check, and the
-        // engine applies the real predicate at createRuntime regardless.)
-        const unmet = (tool.manifest.requires ?? []).filter((name) => (host as unknown as Record<string, unknown>)[name] == null);
-        if (unmet.length) {
-          throw new RenderError('TOOL_REQUIRES_UNMET', 501,
-            `Tool "${req.toolId}" requires host.${unmet.join(', host.')} and the in-process render host does not provide ` +
-            `${unmet.length === 1 ? 'it' : 'them'} (configure render.worker.url + LW_RENDER_WORKER_SECRET for the Chromium worker - see docs/configuration.md)`);
-        }
-        if (htmlLayout) {
-          throw new RenderError('SVG_TEMPLATE_REQUIRED', 501,
-            `Tool "${req.toolId}" lays out HTML; the in-process render path exports SVG templates only ` +
-            `(configure render.worker.url + LW_RENDER_WORKER_SECRET for the Chromium worker - see docs/configuration.md)`);
-        }
-        // A curated pack's hooks run in a node:vm context (vm-hooks.ts), not the
-        // server's realm - no process.env, no ambient fetch, no require.
-        const runtime = await engine.createRuntime(tool, host, bakedValues,
-          tool.hooksSource ? { hookExecutor: createVmHookExecutor(dom) } : undefined);
-        if (inputIds.length) {
-          const render = host.export.render.bind(host.export);
-          host.export.render = async (...args) => {
-            const inputs = productionApi.productionInputFacts(runtime.getModel(), { requirements: inputIds.map(id => ({ id, kind: 'input', location: id, expected: '' })) });
-            const result = await render(...args); productionInputs = await inputs; return result;
-          };
-        }
+    sourceObserved = files.every(file => workerEvidence?.resources.some(r => {
+      try { return new URL(r.url).pathname.endsWith(`/tools/${file.path}`) && r.sha256 === file.sha256; } catch { return false; }
+    }));
+    requireGovernedInputs(governed, sourceObserved ? productionInputs ?? {} : {});
+    brandReport = await finishRuleReport(deps.managedRules, initialValues, sourceObserved ? productionInputs ?? {} : {});
+    if (brandReport?.disposition === 'draft') markBrandDraft('');
+    if (deps.resolveProvenance) {
+      const resourceUrls = (workerEvidence?.resources ?? []).map(r => r.url).join('\n');
+      const refs = collectCatalogRefs(resourceUrls, bakedValues);
+      if (refs.length) {
         try {
-          const canvas = dom.window.document.getElementById('canvas');
-          if (!canvas) throw new RenderError('RENDER_FAILED', 500, 'render canvas missing');
-          canvas.innerHTML = runtime.getHydrated();
-          if (observer) runtimeEvidence = {
-            initialValuesHash: evidenceHash(Object.fromEntries(runtime.getModel().map((input) => [input.id, input.value]))),
-            hydratedHash: sha256Hex(runtime.getHydrated()), hookErrors: runtime.hookErrors.length, droppedAssets: runtime.droppedAssets.length,
-          };
-          const opts: Record<string, unknown> = { embedMeta: false, watermark };
-          if (pxW) opts.width = pxW;
-          if (pxH) opts.height = pxH;
-          const blob = await runtime.export(canvas, 'svg', opts);
-          const text = new TextDecoder().decode(new Uint8Array(await blob.arrayBuffer()));
-          if (runtimeEvidence) { runtimeEvidence.hookErrors = runtime.hookErrors.length; runtimeEvidence.droppedAssets = runtime.droppedAssets.length; runtimeEvidence.hydratedHash = sha256Hex(runtime.getHydrated()); }
-          // Honest failure: a lifecycle hook threw AND the output is blank ⇒ the bytes
-          // aren't a real render. (A hookless tool has no hookErrors; a trivial {} hook
-          // doesn't error.)
-          if (runtime.hookErrors.length && (!text.trim() || !/<svg[\s>]/i.test(text))) {
-            const detail = runtime.hookErrors.map((h) => `${h.hook}: ${h.message}`).join('; ');
-            throw new RenderError('RENDER_FAILED', 400, `Render produced no output — ${detail}`);
-          }
-          return text;
-        } finally { runtime.destroy(); }
-      });
-    } catch (e) {
-      // A held file the engine reached for, past the check above (plans/82 M4).
-      if (e instanceof AssetHeldError) throw assetHeld([...e.assets, ...(hostGate?.held ?? [])], supplied);
-      throw e;
+          const ingredients = await deps.resolveProvenance(refs);
+          if (ingredients.length) provenance = provenanceDoc(ingredients);
+        } catch { /* attribution is best-effort; the render itself is not */ }
+      }
     }
-    if (hostGate?.held.size) throw assetHeld([...hostGate.held], supplied);
-  }
-
-  const sourceObserved = !inWorker || files.every(file => workerEvidence?.resources.some(r => {
-    try { return new URL(r.url).pathname.endsWith(`/tools/${file.path}`) && r.sha256 === file.sha256; } catch { return false; }
-  }));
-  requireGovernedInputs(governed, sourceObserved ? productionInputs ?? {} : {});
-  const brandReport = await finishRuleReport(deps.managedRules, initialValues, sourceObserved ? productionInputs ?? {} : {});
-  if (watermark) svgStr = applyPreviewWatermark(svgStr);
-  if (brandReport?.disposition === 'draft') svgStr = markBrandDraft(svgStr);
-
-  // Provenance: whatever catalog assets this render referenced (baked params or
-  // the SVG itself) become ingredients, embedded in the bytes so attribution
-  // survives the file leaving lolly. Resolver failures never fail a render.
-  let provenance: ProvenanceDoc | undefined;
-  if (deps.resolveProvenance) {
-    const refs = collectCatalogRefs(svgStr, bakedValues);
-    if (refs.length) {
-      try {
-        const ingredients = await deps.resolveProvenance(refs);
-        if (ingredients.length) provenance = provenanceDoc(ingredients);
-      } catch { /* attribution is best-effort; the render itself is not */ }
+    let bytes = motionOut.bytes;
+    if (!req.stripMetadata) {
+      bytes = embedVideoProvenance(
+        engine,
+        bytes,
+        format as 'mp4' | 'webm',
+        videoProvenanceTagsFor(req.toolId, deps.config.instance.baseUrl, provenance),
+      );
     }
-  }
-  if (provenance) svgStr = embedSvgProvenance(svgStr, provenance);
-
-  let out: CacheEntry;
-  if (format === 'svg') {
-    out = { bytes: new TextEncoder().encode(svgStr), mime: 'image/svg+xml' };
+    out = { bytes, mime: motionOut.mime, ...(provenance ? { provenance } : {}) };
   } else {
-    // Rasterise the finished (watermarked + provenance-islanded) SVG. The Chromium
-    // worker is the single rasteriser when configured - one engine so what the shell
-    // shows is what exports; in-process resvg is the fallback for a worker-less deploy
-    // (the hosted demo today). Provenance + C2PA stay plane-side either way. Once a
-    // worker is always present, resvg (and its native binary) is removed - see
-    // plans/22.
-    let raster: { bytes: Uint8Array; mime: string };
-    if (deps.worker && !LEGACY_RESVG) {
+    let svgStr: string;
+    if (inWorker) {
+      if (!deps.worker) {
+        throw new RenderError('HOOKED_TOOL_NEEDS_CHROMIUM', 501,
+          `Tool "${req.toolId}" ships hooks; the in-process render path runs hook-less tools only ` +
+          `(set render.allowHooksInFastPath for a curated pack, or configure render.worker.url + ` +
+          `LW_RENDER_WORKER_SECRET for the Chromium worker - see docs/configuration.md)`);
+      }
       try {
-        raster = await rasteriseViaWorker(deps.worker, { svg: svgStr, format, ...(pxW ? { width: pxW } : {}) }, { signal: req.signal, ...(req.deadlineAt ? { deadlineAt: req.deadlineAt } : {}) });
+        const model = engine.buildInputModel(tool.manifest, { profile: { ...req.profile }, initial: bakedValues });
+        const boundValues = Object.fromEntries(model
+          .filter(input => input.bindToProfile).map(input => [input.id, input.value]));
+        const readable = workerQuery(engine, model, { ...boundValues, ...bakedValues,
+          ...(pxW ? { width: st.width } : {}), ...(pxH ? { height: st.height } : {}),
+          ...(st.unit ? { unit: st.unit } : {}), ...(st.dpi ? { dpi: st.dpi } : {}),
+        }, deps.config.instance.baseUrl, deps.workerFiles);
+        const packed = readable.length > 4096 ? await engine.packQuery(readable) : null;
+        const query = packed && packed.length + 2 < readable.length ? `z=${packed}` : readable;
+        // The worker navigates through ordinary HTTP servers/proxies. Bound the
+        // navigation before handing it off, including an incompressible document.
+        if (Buffer.byteLength(query) > 8 * 1024) {
+          throw new RenderError('RENDER_INPUT_TOO_LARGE', 413, 'document exceeds the browser navigation budget after packing');
+        }
+        req.signal?.throwIfAborted();
+        svgStr = await renderViaWorker(deps.worker, {
+          ...(deps.workerReadToken ? { readToken: deps.workerReadToken } : {}),
+          ...(deps.brandRevision ? { brandRevision: deps.brandRevision } : {}),
+          ...(production || deps.managedRules ? { evidence: true, inputIds } : {}),
+          toolId: req.toolId,
+          query,
+          overrides: {},
+          format: 'svg',
+          profile: req.profile,
+        }, { signal: req.signal, ...(req.deadlineAt ? { deadlineAt: req.deadlineAt } : {}), onEvidence: value => { workerEvidence = value; productionInputs = value.inputs; } });
       } catch (e) {
         if (e instanceof WorkerError) throw renderErrorFromWorker(e);
         throw e;
       }
     } else {
-      raster = { bytes: await svgToPng(svgStr, pxW), mime: 'image/png' };
+      try {
+        svgStr = await withRenderHost({ pack, profile: req.profile, hostedResolver,
+          ...(observer ? { observeCatalogAsset: (asset, bytes) => observer.observe('catalog', asset, bytes) } : {}),
+          ...(hostGate ? { assetGate: hostGate } : {}),
+        }, async (dom, host) => {
+          req.signal?.throwIfAborted();
+          // Manifest `requires` (engine 1.183): the optional host.* APIs the hooks
+          // call unguarded. The engine refuses the mount when one is absent; say so
+          // as a 501 with the API named, like the hooked-tool refusal, instead of a
+          // bare 500. The work host carries tokens (when the pack has them) and
+          // color; text, compose, audio and the device APIs live in the Chromium
+          // worker's shell, so the fix is the worker, not a config flag.
+          // (Mirrors core's `missingRequires`; the root `@lolly-tools/core` entry
+          // pulls DOM-typed modules this Node-only program cannot check, and the
+          // engine applies the real predicate at createRuntime regardless.)
+          const unmet = (tool.manifest.requires ?? []).filter((name) => (host as unknown as Record<string, unknown>)[name] == null);
+          if (unmet.length) {
+            throw new RenderError('TOOL_REQUIRES_UNMET', 501,
+              `Tool "${req.toolId}" requires host.${unmet.join(', host.')} and the in-process render host does not provide ` +
+              `${unmet.length === 1 ? 'it' : 'them'} (configure render.worker.url + LW_RENDER_WORKER_SECRET for the Chromium worker - see docs/configuration.md)`);
+          }
+          if (htmlLayout) {
+            throw new RenderError('SVG_TEMPLATE_REQUIRED', 501,
+              `Tool "${req.toolId}" lays out HTML; the in-process render path exports SVG templates only ` +
+              `(configure render.worker.url + LW_RENDER_WORKER_SECRET for the Chromium worker - see docs/configuration.md)`);
+          }
+          // A curated pack's hooks run in a node:vm context (vm-hooks.ts), not the
+          // server's realm - no process.env, no ambient fetch, no require.
+          const runtime = await engine.createRuntime(tool, host, bakedValues,
+            tool.hooksSource ? { hookExecutor: createVmHookExecutor(dom) } : undefined);
+          if (inputIds.length) {
+            const render = host.export.render.bind(host.export);
+            host.export.render = async (...args) => {
+              const inputs = productionApi.productionInputFacts(runtime.getModel(), { requirements: inputIds.map(id => ({ id, kind: 'input', location: id, expected: '' })) });
+              const result = await render(...args); productionInputs = await inputs; return result;
+            };
+          }
+          try {
+            const canvas = dom.window.document.getElementById('canvas');
+            if (!canvas) throw new RenderError('RENDER_FAILED', 500, 'render canvas missing');
+            canvas.innerHTML = runtime.getHydrated();
+            if (observer) runtimeEvidence = {
+              initialValuesHash: evidenceHash(Object.fromEntries(runtime.getModel().map((input) => [input.id, input.value]))),
+              hydratedHash: sha256Hex(runtime.getHydrated()), hookErrors: runtime.hookErrors.length, droppedAssets: runtime.droppedAssets.length,
+            };
+            const opts: Record<string, unknown> = { embedMeta: false, watermark };
+            if (pxW) opts.width = pxW;
+            if (pxH) opts.height = pxH;
+            const blob = await runtime.export(canvas, 'svg', opts);
+            const text = new TextDecoder().decode(new Uint8Array(await blob.arrayBuffer()));
+            if (runtimeEvidence) { runtimeEvidence.hookErrors = runtime.hookErrors.length; runtimeEvidence.droppedAssets = runtime.droppedAssets.length; runtimeEvidence.hydratedHash = sha256Hex(runtime.getHydrated()); }
+            // Honest failure: a lifecycle hook threw AND the output is blank ⇒ the bytes
+            // aren't a real render. (A hookless tool has no hookErrors; a trivial {} hook
+            // doesn't error.)
+            if (runtime.hookErrors.length && (!text.trim() || !/<svg[\s>]/i.test(text))) {
+              const detail = runtime.hookErrors.map((h) => `${h.hook}: ${h.message}`).join('; ');
+              throw new RenderError('RENDER_FAILED', 400, `Render produced no output — ${detail}`);
+            }
+            return text;
+          } finally { runtime.destroy(); }
+        });
+      } catch (e) {
+        // A held file the engine reached for, past the check above (plans/82 M4).
+        if (e instanceof AssetHeldError) throw assetHeld([...e.assets, ...(hostGate?.held ?? [])], supplied);
+        throw e;
+      }
+      if (hostGate?.held.size) throw assetHeld([...hostGate.held], supplied);
     }
-    let bytes = raster.bytes;
-    // PNG carries provenance in an iTXt chunk; other raster/vector-print formats get
-    // it from the plane-side C2PA sign below (the worker never signs).
-    if (provenance && raster.mime === 'image/png') bytes = addPngProvenance(bytes, provenance);
-    out = { bytes, mime: raster.mime };
+
+    sourceObserved = !inWorker || files.every(file => workerEvidence?.resources.some(r => {
+      try { return new URL(r.url).pathname.endsWith(`/tools/${file.path}`) && r.sha256 === file.sha256; } catch { return false; }
+    }));
+    requireGovernedInputs(governed, sourceObserved ? productionInputs ?? {} : {});
+    brandReport = await finishRuleReport(deps.managedRules, initialValues, sourceObserved ? productionInputs ?? {} : {});
+    if (watermark) svgStr = applyPreviewWatermark(svgStr);
+    if (brandReport?.disposition === 'draft') svgStr = markBrandDraft(svgStr);
+
+    // Provenance: whatever catalog assets this render referenced (baked params or
+    // the SVG itself) become ingredients, embedded in the bytes so attribution
+    // survives the file leaving lolly. Resolver failures never fail a render.
+    if (deps.resolveProvenance) {
+      const refs = collectCatalogRefs(svgStr, bakedValues);
+      if (refs.length) {
+        try {
+          const ingredients = await deps.resolveProvenance(refs);
+          if (ingredients.length) provenance = provenanceDoc(ingredients);
+        } catch { /* attribution is best-effort; the render itself is not */ }
+      }
+    }
+    if (provenance) svgStr = embedSvgProvenance(svgStr, provenance);
+
+    if (format === 'svg') {
+      out = { bytes: new TextEncoder().encode(svgStr), mime: 'image/svg+xml' };
+    } else {
+      // Rasterise the finished (watermarked + provenance-islanded) SVG. The Chromium
+      // worker is the single rasteriser when configured - one engine so what the shell
+      // shows is what exports; in-process resvg is the fallback for a worker-less deploy
+      // (the hosted demo today). Provenance + C2PA stay plane-side either way. Once a
+      // worker is always present, resvg (and its native binary) is removed - see
+      // plans/22.
+      let raster: { bytes: Uint8Array; mime: string };
+      if (deps.worker && !LEGACY_RESVG) {
+        try {
+          raster = await rasteriseViaWorker(deps.worker, { svg: svgStr, format, ...(pxW ? { width: pxW } : {}) }, { signal: req.signal, ...(req.deadlineAt ? { deadlineAt: req.deadlineAt } : {}) });
+        } catch (e) {
+          if (e instanceof WorkerError) throw renderErrorFromWorker(e);
+          throw e;
+        }
+      } else {
+        raster = { bytes: await svgToPng(svgStr, pxW), mime: 'image/png' };
+      }
+      let bytes = raster.bytes;
+      // PNG carries provenance in an iTXt chunk; other raster/vector-print formats get
+      // it from the plane-side C2PA sign below (the worker never signs).
+      if (provenance && raster.mime === 'image/png') bytes = addPngProvenance(bytes, provenance);
+      out = { bytes, mime: raster.mime };
+    }
+    if (provenance) out.provenance = provenance;
   }
-  if (provenance) out.provenance = provenance;
 
   // Real C2PA signing (plans/17 §16): with an instance signer configured, sign
   // the finished bytes - including the provenance island above - so the export

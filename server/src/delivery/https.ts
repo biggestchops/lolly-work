@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 /** Fixed signed-HTTPS egress for an organization-owned receiving service. */
 import { createHmac } from 'node:crypto';
+import { deliveryFilename } from './s3.ts';
 import type { DeliveryInput, DeliveryProvider, DeliveryReceipt } from './types.ts';
 
 export interface HttpsDeliveryOptions {
@@ -93,11 +94,51 @@ export function createHttpsDeliveryProvider(
           'x-lolly-content-sha256': input.sha256.toLowerCase(),
           'x-lolly-timestamp': timestamp,
           'x-lolly-signature': `v1=${signature}`,
+          ...(input.packet ? { 'x-lolly-packet-sha256': input.packet.sha256.toLowerCase() } : {}),
         },
         body: Buffer.from(input.bytes.buffer, input.bytes.byteOffset, input.bytes.byteLength),
       });
       if (!response.ok) throw new Error(`https delivery receiver ${response.status}`);
-      return receiptFrom(response, input);
+      const primaryReceipt = await receiptFrom(response, input);
+      if (input.packet) {
+        const packetName = `${deliveryFilename(input.name, input.format)}.packet.json`;
+        const packetInput: DeliveryInput = {
+          deliveryId: `${input.deliveryId}:packet`,
+          bytes: input.packet.bytes,
+          name: packetName,
+          format: 'json',
+          contentType: 'application/json',
+          sha256: input.packet.sha256,
+        };
+        const packetTs = String(now());
+        const encodedPacketName = Buffer.from(packetName, 'utf8').toString('base64url');
+        const packetSig = createHmac('sha256', secret)
+          .update(httpsDeliveryCanonical(packetInput, packetTs, encodedPacketName))
+          .digest('hex');
+        const packetRes = await fetchImpl(url, {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(input.packet.bytes.byteLength),
+            'x-lolly-delivery-id': packetInput.deliveryId,
+            'x-lolly-companion-of': input.deliveryId,
+            'x-lolly-format': 'json',
+            'x-lolly-name': encodedPacketName,
+            'x-lolly-name-encoding': 'base64url',
+            'x-lolly-content-sha256': input.packet.sha256.toLowerCase(),
+            'x-lolly-timestamp': packetTs,
+            'x-lolly-signature': `v1=${packetSig}`,
+          },
+          body: Buffer.from(input.packet.bytes.buffer, input.packet.bytes.byteOffset, input.packet.bytes.byteLength),
+        });
+        if (!packetRes.ok) {
+          await packetRes.body?.cancel().catch(() => {});
+          throw new Error(`https delivery packet receiver ${packetRes.status}`);
+        }
+        await packetRes.body?.cancel().catch(() => {});
+      }
+      return primaryReceipt;
     },
   };
 }

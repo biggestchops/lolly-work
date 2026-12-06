@@ -38,7 +38,7 @@ import { workerTransport } from './transport.ts';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, BrowserContext, BrowserContextOptions } from 'playwright-core';
+import type { Browser, BrowserContext, BrowserContextOptions, Download } from 'playwright-core';
 import { createSemaphore } from './semaphore.ts';
 import { declaredOrigins, egressChecker } from './egress.ts';
 import { renderWebBase } from './web-base.ts';
@@ -55,6 +55,10 @@ const SECRET = process.env.LW_RENDER_WORKER_SECRET ?? '';
 const TS_SKEW_MS = Number(process.env.LW_RENDER_TS_SKEW_MS ?? 5 * 60 * 1000);
 const NAV_TIMEOUT_MS = Number(process.env.LW_RENDER_NAV_TIMEOUT_MS ?? 30_000);
 const EXPORT_TIMEOUT_MS = Number(process.env.LW_RENDER_EXPORT_TIMEOUT_MS ?? 20_000);
+const MOTION_IDLE_TIMEOUT_MS = Number(process.env.LW_RENDER_MOTION_IDLE_TIMEOUT_MS ?? EXPORT_TIMEOUT_MS);
+const MOTION_TIMEOUT_MS = Number(process.env.LW_RENDER_MOTION_TIMEOUT_MS ?? 300_000);
+export const MAX_BYTES = 32 * 1024 * 1024;
+export const MAX_MOTION_DURATION_SEC = 120;
 const MAX_CONCURRENT = Number(process.env.LW_RENDER_MAX_CONCURRENT ?? 4);
 const MAIN = !!process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const browserOptions = workerBrowserOptions();
@@ -128,6 +132,10 @@ let browserGetterOverride: (() => Promise<Browser>) | null = null;
 export function __setBrowserGetterForTests(fn: (() => Promise<Browser>) | null): void {
   browserGetterOverride = fn;
 }
+let motionTimeoutsOverride: { idleMs: number; hardMs: number } | null = null;
+export function __setMotionTimeoutsForTests(opts: { idleMs: number; hardMs: number } | null): void {
+  motionTimeoutsOverride = opts;
+}
 export async function getBrowser(): Promise<Browser> {
   if (browserGetterOverride) return browserGetterOverride();
   return browserLifecycle.get();
@@ -141,15 +149,47 @@ export function projectFileRead(method: string, pathname: string): boolean {
   return (method === 'GET' || method === 'HEAD') && /^\/api\/v1\/projects\/[^/]+\/files\/[^/]+$/.test(pathname);
 }
 
-function exportUrl(toolId: string, query: string, overrides: Record<string, unknown>): string {
+export function exportUrl(
+  toolId: string,
+  query: string,
+  overrides: Record<string, unknown>,
+  opts: { format?: 'svg' | 'mp4' | 'webm'; watermark?: boolean } = {},
+): string {
   const params = new URLSearchParams(query); // parses the shared param contract (incl. packed z=)
   // Policy-baked locked values win - appended after, so they override the query.
   for (const [k, v] of Object.entries(overrides ?? {})) {
     params.set(k, typeof v === 'string' ? v : JSON.stringify(v));
   }
-  params.set('format', 'svg');
+  const format = opts.format ?? 'svg';
+  params.set('format', format);
   params.set('export', '1');
+  if (format === 'mp4' || format === 'webm') {
+    params.set('c2pa', 'off');
+    params.set('_keepinlinedc2pa', '1');
+    params.set('imprint', opts.watermark ? '1' : '0');
+  }
   return `${WEB_BASE}/t/${encodeURIComponent(toolId)}?${params.toString()}`;
+}
+
+function advancingExportProgress(): (report: unknown) => boolean {
+  let started = false;
+  let done = 0;
+  let total = 0;
+  return (report: unknown) => {
+    if (!report || typeof report !== 'object') return false;
+    const r = report as { phase?: unknown; done?: unknown; total?: unknown };
+    if (r.phase === 'start') {
+      if (started) return false;
+      started = true;
+      return true;
+    }
+    if (r.phase !== 'progress' || typeof r.done !== 'number' || typeof r.total !== 'number'
+      || !Number.isFinite(r.done) || !Number.isFinite(r.total) || r.done <= 0 || r.total <= 0 || r.done > r.total) return false;
+    if (r.total === total && r.done <= done) return false;
+    done = r.done;
+    total = r.total;
+    return true;
+  };
 }
 
 async function withContext<T>(signal: AbortSignal, options: BrowserContextOptions, run: (ctx: BrowserContext, requests: RequestLifecycle) => Promise<T>): Promise<T> {
@@ -190,7 +230,22 @@ async function withContext<T>(signal: AbortSignal, options: BrowserContextOption
   }
 }
 
-async function renderSvg(job: { toolId: string; query: string; overrides: Record<string, unknown>; brandRevision?: string; readToken?: string; evidence?: boolean; inputIds?: string[]; requestSha256?: string }, signal: AbortSignal) {
+async function renderExport(
+  job: {
+    toolId: string;
+    query: string;
+    overrides: Record<string, unknown>;
+    format: 'svg' | 'mp4' | 'webm';
+    watermark?: boolean;
+    brandRevision?: string;
+    readToken?: string;
+    evidence?: boolean;
+    inputIds?: string[];
+    requestSha256?: string;
+  },
+  signal: AbortSignal,
+) {
+  const isMotion = job.format === 'mp4' || job.format === 'webm';
   return withContext(signal, { serviceWorkers: 'block', acceptDownloads: true }, async (ctx, requests) => {
     // Server exports have no member AI lease. Keep their supported shell AI
     // paths off even if WEB_BASE points at a standalone build. Also refuse
@@ -233,14 +288,62 @@ async function renderSvg(job: { toolId: string; query: string; overrides: Record
     signal.throwIfAborted();
     const observedInputs = await observeProductionInputs(page, job.toolId, job.evidence ? job.inputIds ?? [] : []);
     const finishEvidence = job.evidence ? observeWorkerResources(page) : undefined;
-    requests.setDeadline(Date.now() + EXPORT_TIMEOUT_MS);
-    const downloadP = page.waitForEvent('download', { timeout: EXPORT_TIMEOUT_MS });
-    void downloadP.catch(() => {});
-    // 'commit' returns once navigation starts; the export fires later, after the
-    // tool mounts and its hooks settle. The download event is the real gate.
-    await page.goto(exportUrl(job.toolId, job.query, job.overrides), { waitUntil: 'commit', timeout: NAV_TIMEOUT_MS });
-    signal.throwIfAborted();
-    const download = await downloadP;
+    const url = exportUrl(job.toolId, job.query, job.overrides, { format: job.format, watermark: job.watermark });
+
+    let download: Download;
+    if (!isMotion) {
+      requests.setDeadline(Date.now() + EXPORT_TIMEOUT_MS);
+      const downloadP = page.waitForEvent('download', { timeout: EXPORT_TIMEOUT_MS });
+      void downloadP.catch(() => {});
+      // 'commit' returns once navigation starts; the export fires later, after the
+      // tool mounts and its hooks settle. The download event is the real gate.
+      await page.goto(url, { waitUntil: 'commit', timeout: NAV_TIMEOUT_MS });
+      signal.throwIfAborted();
+      download = await downloadP;
+    } else {
+      const idleMs = motionTimeoutsOverride?.idleMs ?? MOTION_IDLE_TIMEOUT_MS;
+      const hardMs = motionTimeoutsOverride?.hardMs ?? MOTION_TIMEOUT_MS;
+      const hardDeadline = Date.now() + hardMs;
+      requests.setDeadline(hardDeadline);
+      const advances = advancingExportProgress();
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let hardTimer: ReturnType<typeof setTimeout> | undefined;
+      let rejectTimeout!: (error: Error) => void;
+      const timeoutP = new Promise<never>((_, reject) => { rejectTimeout = reject; });
+      void timeoutP.catch(() => {});
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        const remaining = hardDeadline - Date.now();
+        if (remaining <= 0) {
+          rejectTimeout(new Error('Motion export exceeded its maximum duration ceiling.'));
+          return;
+        }
+        const waitMs = Math.min(idleMs, remaining);
+        idleTimer = setTimeout(() => {
+          rejectTimeout(new Error(Date.now() >= hardDeadline
+            ? 'Motion export exceeded its maximum duration ceiling.'
+            : 'Motion export stalled without frame encoding progress.'));
+        }, waitMs);
+      };
+      hardTimer = setTimeout(() => {
+        rejectTimeout(new Error('Motion export exceeded its maximum duration ceiling.'));
+      }, hardMs);
+      armIdle();
+      try {
+        await page.exposeFunction?.('__lollyExportProgress', (report: unknown) => {
+          if (advances(report)) armIdle();
+        });
+        const downloadP = page.waitForEvent('download', { timeout: hardMs });
+        void downloadP.catch(() => {});
+        await page.goto(url, { waitUntil: 'commit', timeout: NAV_TIMEOUT_MS });
+        signal.throwIfAborted();
+        download = await Promise.race([downloadP, timeoutP]);
+      } finally {
+        clearTimeout(idleTimer);
+        clearTimeout(hardTimer);
+      }
+    }
+
     if (job.brandRevision && !confirmedBrand) throw new Error('The worker could not verify the selected catalogue revision.');
     signal.throwIfAborted();
     const stream = await download.createReadStream();
@@ -249,14 +352,30 @@ async function renderSvg(job: { toolId: string; query: string; overrides: Record
     let size = 0;
     for await (const c of stream) {
       size += (c as Buffer).length;
-      if (size > 32 * 1024 * 1024) throw new Error('SVG export exceeds 32 MiB.');
+      if (size > MAX_BYTES) throw new Error(isMotion ? 'Motion export exceeds 32 MiB.' : 'SVG export exceeds 32 MiB.');
       chunks.push(c as Buffer);
     }
     await download.delete().catch(() => {});
-    const svg = Buffer.concat(chunks).toString('utf8');
-    if (!/<svg[\s>]/i.test(svg)) throw new Error('export did not produce an <svg>');
-    const inputs = observedInputs(new TextEncoder().encode(svg));
-    return { svg, ...(finishEvidence ? { evidence: { ...await finishEvidence(svg, job.requestSha256!), ...(inputs ? { inputs } : {}) } } : {}) };
+    const rawBytes = Buffer.concat(chunks);
+    if (!isMotion) {
+      const svg = rawBytes.toString('utf8');
+      if (!/<svg[\s>]/i.test(svg)) throw new Error('export did not produce an <svg>');
+      const inputs = observedInputs(new TextEncoder().encode(svg));
+      return { svg, ...(finishEvidence ? { evidence: { ...await finishEvidence(svg, job.requestSha256!), ...(inputs ? { inputs } : {}) } } : {}) };
+    }
+    if (job.format === 'mp4') {
+      if (rawBytes.length < 12 || rawBytes.toString('ascii', 4, 8) !== 'ftyp') throw new Error('export did not produce an MP4 container');
+    } else if (rawBytes.length < 4 || rawBytes[0] !== 0x1a || rawBytes[1] !== 0x45 || rawBytes[2] !== 0xdf || rawBytes[3] !== 0xa3) {
+      throw new Error('export did not produce a WebM container');
+    }
+    const outputSha256 = createHash('sha256').update(rawBytes).digest('hex');
+    const inputs = observedInputs(rawBytes);
+    return {
+      bytesB64: rawBytes.toString('base64'),
+      mime: job.format === 'mp4' ? 'video/mp4' : 'video/webm',
+      outputSha256,
+      ...(finishEvidence ? { evidence: { ...await finishEvidence(rawBytes, job.requestSha256!), ...(inputs ? { inputs } : {}) } } : {}),
+    };
   });
 }
 
@@ -351,7 +470,23 @@ const send = (res: import('node:http').ServerResponse, reply: JobReply): void =>
   res.end(reply.body);
 };
 
-type SignedJob = { toolId?: unknown; query?: unknown; overrides?: unknown; format?: unknown; ts?: unknown; evidence?: unknown; inputIds?: unknown; brandRevision?: unknown; readToken?: unknown; svg?: unknown; width?: unknown; bytesB64?: unknown };
+type SignedJob = {
+  toolId?: unknown;
+  query?: unknown;
+  overrides?: unknown;
+  format?: unknown;
+  watermark?: unknown;
+  maxDurationSec?: unknown;
+  ts?: unknown;
+  evidence?: unknown;
+  inputIds?: unknown;
+  productionInputIds?: unknown;
+  brandRevision?: unknown;
+  readToken?: unknown;
+  svg?: unknown;
+  width?: unknown;
+  bytesB64?: unknown;
+};
 /** Verify the HMAC over the exact raw bytes, then the timestamp freshness. */
 function verifyJob(raw: string, sig: unknown): SignedJob | JobReply {
   if (typeof sig !== 'string' || !macEquals(sig, hmac(raw))) return failed(401, 'BAD_SIGNATURE', 'invalid or missing render signature');
@@ -393,19 +528,49 @@ export async function runJob(path: '/render' | '/rasterise', raw: string, sig: u
     }
   }
 
-  // /render - a toolId → SVG via the shell export (hooked/HTML tools).
-  if (typeof job.toolId !== 'string' || typeof job.query !== 'string' || job.format !== 'svg') {
-    return failed(400, 'BAD_REQUEST', 'expected { toolId, query, format:"svg", overrides }');
+  // /render - a toolId → SVG or bounded motion via the shell export.
+  const format = job.format === undefined ? 'svg' : job.format;
+  if (typeof job.toolId !== 'string' || typeof job.query !== 'string' || (format !== 'svg' && format !== 'mp4' && format !== 'webm')) {
+    return failed(400, 'BAD_REQUEST', 'expected { toolId, query, format?:"svg"|"mp4"|"webm", overrides }');
   }
-  if (job.inputIds !== undefined && (!Array.isArray(job.inputIds) || job.inputIds.length > 128 || job.inputIds.some(id => typeof id !== 'string' || !id || id.length > 4096))) return failed(400, 'BAD_REQUEST', 'invalid production input ids');
+  if (job.watermark !== undefined && typeof job.watermark !== 'boolean') {
+    return failed(400, 'BAD_REQUEST', 'invalid watermark flag');
+  }
+  const maxDurationSec = job.maxDurationSec === undefined ? MAX_MOTION_DURATION_SEC : job.maxDurationSec;
+  if (typeof maxDurationSec !== 'number' || !Number.isFinite(maxDurationSec) || maxDurationSec <= 0 || maxDurationSec > MAX_MOTION_DURATION_SEC) {
+    return failed(400, 'BAD_REQUEST', 'maxDurationSec must be greater than 0 and at most 120');
+  }
+  const rawInputIds = job.inputIds !== undefined ? job.inputIds : job.productionInputIds;
+  if (rawInputIds !== undefined && (!Array.isArray(rawInputIds) || rawInputIds.length > 128 || rawInputIds.some(id => typeof id !== 'string' || !id || id.length > 4096))) return failed(400, 'BAD_REQUEST', 'invalid production input ids');
   if (job.readToken !== undefined && (typeof job.readToken !== 'string' || job.readToken.length > 8192)) return failed(400, 'BAD_REQUEST', 'invalid render read credential');
-  const overrides = (job.overrides && typeof job.overrides === 'object') ? job.overrides as Record<string, unknown> : {};
+  const overrides = (job.overrides && typeof job.overrides === 'object' && !Array.isArray(job.overrides)) ? job.overrides as Record<string, unknown> : {};
+  if (format === 'mp4' || format === 'webm') {
+    const queryParams = new URLSearchParams(job.query);
+    const rawSec = overrides.seconds !== undefined ? String(overrides.seconds) : queryParams.get('seconds');
+    if (rawSec !== null) {
+      const requestedSec = Number(rawSec);
+      if (!Number.isFinite(requestedSec) || requestedSec <= 0 || requestedSec > maxDurationSec) {
+        return failed(400, 'BAD_REQUEST', `motion duration must be greater than 0 and at most ${maxDurationSec}s`);
+      }
+    }
+  }
 
   const release = await permit();
   if (!release) return busy();
   try {
     const brandRevision = typeof job.brandRevision === 'string' ? job.brandRevision : undefined;
-    const output = await renderSvg({ toolId: job.toolId, query: job.query, overrides, brandRevision, readToken: job.readToken as string | undefined, evidence: job.evidence === true, inputIds: job.inputIds as string[] | undefined, requestSha256: createHash('sha256').update(raw).digest('hex') }, signal);
+    const output = await renderExport({
+      toolId: job.toolId,
+      query: job.query,
+      overrides,
+      format,
+      watermark: job.watermark === true,
+      brandRevision,
+      readToken: job.readToken as string | undefined,
+      evidence: job.evidence === true,
+      inputIds: rawInputIds as string[] | undefined,
+      requestSha256: createHash('sha256').update(raw).digest('hex'),
+    }, signal);
     return json(200, { ...output, ...(brandRevision ? { brandRevision } : {}) }, true);
   } catch (e) {
     return failed(502, 'RENDER_FAILED', `Chromium render failed: ${(e as Error).message}`);

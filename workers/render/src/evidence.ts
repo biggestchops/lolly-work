@@ -19,11 +19,11 @@ export function observeWorkerResources(page: Page) {
     pending.add(work); void work.finally(() => pending.delete(work));
   };
   page.on('response', observe);
-  return async (svg: string, requestSha256: string) => {
+  return async (output: string | Uint8Array, requestSha256: string) => {
     page.off('response', observe);
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([Promise.all([...pending]), new Promise<void>(resolve => { timer = setTimeout(() => { limitations.add('worker-resource-read-timeout'); resolve(); }, 5000); })]);
     if (timer) clearTimeout(timer); sealed = true;
-    return { version: 1 as const, requestSha256, outputSha256: digest(svg), resources: resources.sort((a, b) => a.url.localeCompare(b.url) || a.sha256.localeCompare(b.sha256)), limitations: [...limitations].sort() };
+    return { version: 1 as const, requestSha256, outputSha256: digest(output), resources: resources.sort((a, b) => a.url.localeCompare(b.url) || a.sha256.localeCompare(b.sha256)), limitations: [...limitations].sort() };
   };
 }

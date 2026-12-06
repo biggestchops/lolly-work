@@ -188,6 +188,18 @@ const ROUTE_SCOPES: Readonly<Record<string, typeof ANY | readonly TokenScope[]>>
   'GET /api/v1/deliveries': ['delivery'],
   'GET /api/v1/deliveries/:id': ['delivery'],
   'POST /api/v1/deliveries/:id/retry': ['delivery'],
+  'POST /api/v1/deliveries/dispatch-due': ['delivery'],
+
+  'POST /api/v1/campaigns': ['render'],
+  'GET /api/v1/campaigns': ['render', 'delivery', 'approvals.request'],
+  'GET /api/v1/campaigns/:id': ['render', 'delivery', 'approvals.request'],
+  'POST /api/v1/campaigns/:id/editions': ['render'],
+  'GET /api/v1/campaigns/:id/editions/:editionId': ['render', 'delivery', 'approvals.request'],
+  'GET /api/v1/campaigns/:id/diff': ['render', 'delivery', 'approvals.request'],
+  'POST /api/v1/campaigns/:id/slices/approve': ['approvals.request'],
+  'POST /api/v1/campaigns/:id/deliveries': ['delivery'],
+  'GET /api/v1/campaigns/:id/calendar.ics': ['render', 'delivery', 'approvals.request'],
+  'POST /api/v1/campaigns/:id/calendar-token': ['render'],
 
   'GET /catalog/*': ['catalog.read'],
   'HEAD /catalog/*': ['catalog.read'],

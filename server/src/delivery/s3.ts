@@ -105,6 +105,23 @@ export function createS3DeliveryProvider(
       if (!Number.isFinite(deliveredSize) || deliveredSize !== input.bytes.byteLength) {
         throw new Error(`s3 delivery size mismatch (${deliveredSize} != ${input.bytes.byteLength})`);
       }
+      if (input.packet) {
+        const packetKey = `${key}.packet.json`;
+        const signedPacket = signS3Request({
+          options: signedOptions,
+          ...creds,
+          key: packetKey,
+          method: 'PUT',
+          payloadHash: input.packet.sha256,
+        });
+        const putPacket = await fetchImpl(signedPacket.url, {
+          method: 'PUT',
+          redirect: 'error',
+          headers: { ...signedPacket.headers, 'content-type': 'application/json' },
+          body: Buffer.from(input.packet.bytes.buffer, input.packet.bytes.byteOffset, input.packet.bytes.byteLength),
+        });
+        if (!putPacket.ok) throw new Error(`s3 delivery packet put ${putPacket.status}`);
+      }
       return {
         remoteId: key,
         ...(options.publicBaseUrl ? { url: publicUrl(options.publicBaseUrl, key) } : {}),
