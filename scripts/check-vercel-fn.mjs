@@ -141,11 +141,14 @@ try {
   assert.equal(shell.headers.get('cache-control'), 'private, no-cache, no-transform');
   for (const name of assets.files.filter(name => /\.(?:js|css)$/.test(name))) {
     const module = await request(`/admin/${name}`); assert.equal(module.status, 200);
-    assert.equal(module.headers.get('cache-control'), 'public, max-age=0, s-maxage=0, must-revalidate, no-transform');
+    // A lazy chunk in dist/ carries its content hash in its name, so it is immutable.
+    assert.equal(module.headers.get('cache-control'), /^dist\/.+-[0-9A-Z]{8}\.js$/.test(name)
+      ? 'public, max-age=31536000, s-maxage=31536000, immutable, no-transform'
+      : 'public, max-age=0, s-maxage=0, must-revalidate, no-transform');
     assert.match(module.headers.get('etag') ?? '', /^"[0-9a-f]{64}(?:-br|-gzip)?"$/);
     assert.equal(await module.text(), readFileSync(join(root, 'console', name), 'utf8'));
   }
-  for (const path of [`/admin/app.js?v=${assets.revision}`, `/admin/styles.css?v=${assets.revision}`]) {
+  for (const path of [`/admin/dist/app.js?v=${assets.revision}`, `/admin/dist/styles.css?v=${assets.revision}`]) {
     const selected = await request(path, { headers: { 'accept-encoding': 'br' } }); assert.equal(selected.status, 200);
     assert.equal(selected.headers.get('cache-control'), 'public, max-age=31536000, s-maxage=31536000, immutable, no-transform');
     assert.equal(selected.headers.get('content-encoding'), 'br');
