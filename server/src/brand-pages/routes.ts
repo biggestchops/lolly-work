@@ -227,7 +227,8 @@ export function createBrandPages(d: BrandPagesDeps) {
         const line = `${user.email} asked for review on the “${step.name}” step.`;
         await d.store.putMessage({
           id: `msg_${randomId(8)}`, kind: 'approval', severity: 'action', audience: { groups: step.approvers.groups },
-          title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' }, dismissible: true,
+          title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' },
+          data: { approvalId, stepIndex: String(approval.stepIndex) }, dismissible: true,
         });
         const reviewers = (await d.store.listUsers()).filter(candidate => !candidate.disabledAt && candidate.id !== user.id && isEligible(step, candidate.groups));
         d.notifier.email(reviewers.map(candidate => candidate.email), `Approval requested: ${title}`, `${line}\n\nReview it: ${origin}/admin#/approvals`);

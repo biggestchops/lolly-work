@@ -15,7 +15,7 @@ import type { InstanceConfig } from '../config/instance.ts';
 import type { Store, UserRecord } from '../store/types.ts';
 import { accessAtLeast, type ProjectAccess } from '../rbac/project-access.ts';
 import { randomId } from '../lib/crypto.ts';
-import { nameWithoutEmail } from './sharing.ts';
+import { nameWithoutEmail, shareMessageId } from './sharing.ts';
 import {
   activeProjectFile, projectFileExpiry, projectFileInput, projectFileParts, projectFilePolicy, projectFilesEnabled, projectFileWire,
   removeProjectFile, sweepExpiredProjectFiles, validProjectFileName, PROJECT_FILE_PART_BYTES, PROJECT_FILE_PENDING_FILES, PROJECT_FILE_PENDING_LIMIT,
@@ -88,7 +88,12 @@ export function registerProjectFileRoutes(router: ReturnType<typeof createRouter
   };
 
   router.add('GET', '/api/v1/projects/:id/files', async (req, res, ctx) => {
-    if (!await gate(req, res, ctx.params.id!, 'read')) return;
+    const gated = await gate(req, res, ctx.params.id!, 'read');
+    if (!gated) return;
+    const sessionUser = await d.memberOf(req);
+    if (sessionUser?.id && !sessionUser.id.startsWith('svc_')) {
+      await d.store.ackMessage(shareMessageId(ctx.params.id!, sessionUser.id), sessionUser.id);
+    }
     const policy = projectFilePolicy(d.config);
     const [files, usage] = await Promise.all([d.store.listProjectFiles(ctx.params.id!), d.store.projectFileUsage(ctx.params.id!)]);
     const uploaders = [...new Set(files.map((f) => f.createdBy))];

@@ -232,7 +232,8 @@ export function createBrandEdits(d: BrandEditsDeps) {
         const line = `${user.email} asked for review on the “${step.name}” step.`;
         await store.putMessage({
           id: `msg_${randomId(8)}`, kind: 'approval', severity: 'action', audience: { groups: step.approvers.groups },
-          title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' }, dismissible: true,
+          title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' },
+          data: { approvalId, stepIndex: String(approval.stepIndex) }, dismissible: true,
         });
         const origin = new URL(d.config.instance.baseUrl).origin;
         const reviewers = (await store.listUsers()).filter(candidate => !candidate.disabledAt && candidate.id !== user.id && isEligible(step, candidate.groups));

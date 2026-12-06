@@ -104,7 +104,7 @@ export function createPostgresRenderStore(pool: RenderDatabase): RenderStore {
                finished_at=clock_timestamp(),updated_at=clock_timestamp()
              where id=$1 and lease_token=$2 and state='running' and lease_until>clock_timestamp() returning ${FINISHED_RENDER_COLUMNS}`,
             [id, token, JSON.stringify(outcome.output)]);
-          await appendFinishedCallbacks(db, rows as unknown as FinishedRenderRow[]);
+          await appendFinishedCallbacks(db, rows as unknown as FinishedRenderRow[], { notifyBatchReady: true });
           return rows.length === 1;
         }
         const { rows } = await db.query(
@@ -116,7 +116,7 @@ export function createPostgresRenderStore(pool: RenderDatabase): RenderStore {
            where id=$1 and lease_token=$2 and state='running' and lease_until>clock_timestamp() returning state, ${FINISHED_RENDER_COLUMNS}`,
           [id, token, JSON.stringify(outcome.error), outcome.retryAfterMs ?? null]);
         // A failure that will be retried has not finished.
-        await appendFinishedCallbacks(db, rows.filter((row) => row.state === 'failed') as unknown as FinishedRenderRow[]);
+        await appendFinishedCallbacks(db, rows.filter((row) => row.state === 'failed') as unknown as FinishedRenderRow[], { notifyBatchReady: true });
         return rows.length === 1;
       });
     },

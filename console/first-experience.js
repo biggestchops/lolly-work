@@ -4,6 +4,7 @@
  *   - starting or locked app theme (`light` / `dark` / `brand`, or let each person decide)
  *   - starting or locked browse shelf (`tools` / `utilities` / `assets` / `projects`)
  *   - welcome notice (`default` / `custom` / `none`)
+ *   - first-minute starter tile (`default` / `off` / `custom`)
  *   - featured tools before a person stars their first favourite
  *   - featured utilities before a person stars their first favourite
  */
@@ -57,6 +58,11 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
         ctaLabel: p?.welcome?.ctaLabel ?? '',
         ctaHref: p?.welcome?.ctaHref ?? '',
       },
+      firstPiece: {
+        mode: p?.firstPiece?.mode ?? 'default',
+        toolId: p?.firstPiece?.toolId ?? '',
+        templateId: p?.firstPiece?.templateId ?? '',
+      },
     };
   }
 
@@ -80,6 +86,13 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
               : {}),
           }
         : { mode: state.welcome.mode },
+      firstPiece: state.firstPiece.mode === 'custom'
+        ? {
+            mode: 'custom',
+            toolId: state.firstPiece.toolId.trim().toLowerCase(),
+            ...(state.firstPiece.templateId.trim() ? { templateId: state.firstPiece.templateId.trim().toLowerCase() } : {}),
+          }
+        : { mode: state.firstPiece.mode },
     };
     return out;
   }
@@ -236,6 +249,55 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
       el('h2', { class: 'flush' }, 'Welcome notice'),
       el('p', { class: 'sub flush' }, 'Control the greeting shown at the top of the gallery on a person’s first visit before they dismiss it.'),
       fieldWrap('First-visit welcome', modeSel),
+      customFields,
+    );
+  }
+
+  // ── 2b. First-minute starter tile card ─────────────────────────────────────
+  const firstPieceCardHost = el('section', { class: 'card stack' });
+  function drawFirstPieceCard() {
+    const modeSel = el('select', {
+      'aria-label': 'First-minute starter tile',
+      disabled: !canEdit ? '' : null,
+      onchange: () => { state.firstPiece.mode = modeSel.value; syncDirty(); drawFirstPieceCard(); },
+    },
+      el('option', { value: 'default', selected: state.firstPiece.mode === 'default' ? '' : null }, 'Default'),
+      el('option', { value: 'off', selected: state.firstPiece.mode === 'off' ? '' : null }, 'Off'),
+      el('option', { value: 'custom', selected: state.firstPiece.mode === 'custom' ? '' : null }, 'Custom tool & template'),
+    );
+
+    const customFields = state.firstPiece.mode === 'custom' ? (() => {
+      const listId = 'first-piece-tool-options';
+      const toolIn = el('input', {
+        'aria-label': 'Starter tool slug',
+        list: catalogTools.length ? listId : null,
+        value: state.firstPiece.toolId,
+        maxlength: '64',
+        placeholder: 'e.g. design',
+        disabled: !canEdit ? '' : null,
+        oninput: () => { state.firstPiece.toolId = toolIn.value; syncDirty(); },
+      });
+      const datalist = catalogTools.length
+        ? el('datalist', { id: listId }, ...catalogTools.map((t) => el('option', { value: t.id }, `${t.name} (${t.id})`)))
+        : null;
+      const templateIn = el('input', {
+        'aria-label': 'Starter template slug',
+        value: state.firstPiece.templateId,
+        maxlength: '64',
+        placeholder: 'Optional template slug',
+        disabled: !canEdit ? '' : null,
+        oninput: () => { state.firstPiece.templateId = templateIn.value; syncDirty(); },
+      });
+      return el('div', { class: 'formrow' },
+        fieldWrap('Tool slug', el('div', {}, toolIn, datalist), 'Lowercase tool slug, 1 to 64 characters.'),
+        fieldWrap('Template slug (optional)', templateIn, 'Lowercase letters, numbers, hyphens or underscores.'),
+      );
+    })() : null;
+
+    firstPieceCardHost.replaceChildren(
+      el('h2', { class: 'flush' }, 'First-minute starter tile'),
+      el('p', { class: 'sub flush' }, 'Control the starter piece shown on a first visit before any work is saved.'),
+      fieldWrap('First-minute starter tile', modeSel),
       customFields,
     );
   }
@@ -459,6 +521,7 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
   function drawAll() {
     drawAppearanceCard();
     drawWelcomeCard();
+    drawFirstPieceCard();
     drawToolsCard();
     drawUtilsCard();
     syncDirty();
@@ -472,6 +535,7 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
     errEl,
     themeCardHost,
     welcomeCardHost,
+    firstPieceCardHost,
     toolsCardHost,
     utilsCardHost,
     el('div', { class: 'list-bar' },

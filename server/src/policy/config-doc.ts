@@ -74,8 +74,8 @@ export interface ConfigDocument {
    *  so a document exported before this key existed still hashes the same. */
   tagRules?: TagRuleExport[];
   /** First-use experience settings (featured tools/utilities, theme, starting view,
-   *  welcome notice). Omitted when all settings are at built-in defaults so earlier
-   *  exported documents keep their exact canonical hash. */
+   *  welcome notice, first-minute starter tile). Omitted when all settings are at
+   *  built-in defaults so earlier exported documents keep their exact canonical hash. */
   firstExperience?: FirstExperienceExport;
 }
 

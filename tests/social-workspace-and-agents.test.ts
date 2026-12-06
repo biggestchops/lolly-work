@@ -1086,6 +1086,13 @@ test('unified threads (General Chat, input/file/cell anchors, workRefs, colleagu
     assert.equal(bobMeThreads.status, 200);
     assert.equal(bobMeThreads.json<{ threads: Array<{ id: string }> }>().threads[0]?.id, dmId);
 
+    const bobMeRead = await h.callHttp('POST', '/api/v1/me/thread-reads', {
+      cookie: h.cookieOf(bob),
+      body: { threadIds: [dmId] },
+    });
+    assert.equal(bobMeRead.status, 200);
+    assert.equal(bobMeRead.json<{ count: number }>().count, 1);
+
     // 5. Member-scoped GET /api/v1/projects/:id/activity
     assert.equal((await h.callHttp('GET', '/api/v1/projects/proj_team/activity', { cookie: h.cookieOf(outsider) })).status, 403);
     const actRes = await h.callHttp('GET', '/api/v1/projects/proj_team/activity', { cookie: h.cookieOf(bob) });
@@ -1320,6 +1327,7 @@ test('route delivery classes, scoped service token guard, and account-agent rout
       ['POST', '/api/v1/projects/p1/thread-reads'],
       ['GET', '/api/v1/me/threads'],
       ['POST', '/api/v1/me/threads'],
+      ['POST', '/api/v1/me/thread-reads'],
       ['GET', '/api/v1/projects/p1/activity'],
     ] as const) {
       assert.equal(routeScopes(method, path), null);

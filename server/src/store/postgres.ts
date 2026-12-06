@@ -2160,7 +2160,9 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
     },
     async ackMessage(messageId, userId) {
       await pool.query(
-        'insert into message_acks (message_id, user_id) values ($1, $2) on conflict do nothing',
+        `insert into message_acks (message_id, user_id)
+         select $1, $2 where exists (select 1 from messages where id = $1) and exists (select 1 from users where id = $2)
+         on conflict do nothing`,
         [messageId, userId],
       );
     },

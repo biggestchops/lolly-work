@@ -1,4 +1,5 @@
 import { randomId } from '../lib/crypto.ts';
+import { batchHumanUserId, batchReadyMessageFromSummary } from './batch.ts';
 import type { RenderBatchRecord, RenderRecord, RenderStore } from './types.ts';
 
 interface Queryable {
@@ -31,7 +32,11 @@ export const FINISHED_RENDER_COLUMNS = `id, principal, request->>'callbackUrl' a
  * the lock second sees the other's row as finished. Writers always lock a render
  * before its batch, so this ordering cannot deadlock against a batch cancel.
  */
-export async function appendFinishedCallbacks(db: Queryable, finished: readonly FinishedRenderRow[]): Promise<void> {
+export async function appendFinishedCallbacks(
+  db: Queryable,
+  finished: readonly FinishedRenderRow[],
+  opts?: { notifyBatchReady?: boolean },
+): Promise<void> {
   if (!finished.length) return;
   for (const render of finished) {
     if (!render.callback_url) continue;
@@ -39,16 +44,56 @@ export async function appendFinishedCallbacks(db: Queryable, finished: readonly 
       values ($1,$2,$3,$4,'pending',now(),now(),now()) on conflict (render_id) do nothing`,
       [`cbk_${randomId(16)}`, render.id, render.principal, render.callback_url]);
   }
-  const { rows: batches } = await db.query(`select b.id, b.principal, b.request->>'callbackUrl' as url from render_batches b
-    where b.request ? 'callbackUrl' and exists (select 1 from render_batch_rows m where m.batch_id=b.id and m.render_id=any($1::text[]))
-    order by b.id for update of b`, [finished.map((render) => render.id)]);
+  const { rows: batches } = await db.query(`select b.id, b.principal, b.request->>'callbackUrl' as url,
+      b.request->>'toolId' as tool_id, b.request->>'format' as format
+    from render_batches b
+    where (b.request ? 'callbackUrl' or ($2::boolean and b.principal like 'user:%'))
+      and exists (select 1 from render_batch_rows m where m.batch_id=b.id and m.render_id=any($1::text[]))
+    order by b.id for update of b`, [finished.map((render) => render.id), Boolean(opts?.notifyBatchReady)]);
   for (const batch of batches) {
-    await db.query(`insert into automation_callbacks (id, render_batch_id, principal, url, state, next_attempt_at, created_at, updated_at)
-      select $1,$2,$3,$4,'pending',now(),now(),now()
-      where not exists (select 1 from render_batch_rows m join renders r on r.id=m.render_id
-        where m.batch_id=$2 and r.state in ('queued','running'))
-      on conflict (render_batch_id) do nothing`,
-      [`cbk_${randomId(16)}`, batch.id, batch.principal, batch.url]);
+    if (batch.url) {
+      await db.query(`insert into automation_callbacks (id, render_batch_id, principal, url, state, next_attempt_at, created_at, updated_at)
+        select $1,$2,$3,$4,'pending',now(),now(),now()
+        where not exists (select 1 from render_batch_rows m join renders r on r.id=m.render_id
+          where m.batch_id=$2 and r.state in ('queued','running'))
+        on conflict (render_batch_id) do nothing`,
+        [`cbk_${randomId(16)}`, batch.id, batch.principal, batch.url]);
+    }
+    if (opts?.notifyBatchReady) {
+      const userId = batchHumanUserId(String(batch.principal));
+      if (!userId) continue;
+      const { rows: counts } = await db.query(
+        `select count(*) filter (where r.state in ('queued','running'))::int as pending,
+                count(*) filter (where r.state='succeeded')::int as succeeded,
+                count(*)::int as total,
+                exists (select 1 from users u where u.id=$2) as has_user
+         from render_batch_rows m join renders r on r.id=m.render_id
+         where m.batch_id=$1`,
+        [batch.id, userId],
+      );
+      const stat = counts[0];
+      if (!stat || !stat.has_user || Number(stat.pending) > 0 || Number(stat.succeeded) < 1) continue;
+      const msg = batchReadyMessageFromSummary({
+        id: String(batch.id),
+        userId,
+        toolId: String(batch.tool_id ?? ''),
+        format: String(batch.format ?? ''),
+        succeeded: Number(stat.succeeded),
+        total: Number(stat.total),
+        at: new Date().toISOString(),
+      });
+      await db.query(
+        `insert into messages (id, kind, severity, audience, title, body, cta, data, starts_at, ends_at, dismissible)
+         values ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11)
+         on conflict (id) do update set kind = excluded.kind, title = excluded.title, body = excluded.body,
+           audience = excluded.audience, severity = excluded.severity, cta = excluded.cta,
+           data = excluded.data, starts_at = excluded.starts_at, ends_at = excluded.ends_at,
+           dismissible = excluded.dismissible`,
+        [msg.id, msg.kind, msg.severity, JSON.stringify(msg.audience), msg.title, msg.body ?? null,
+         msg.cta ? JSON.stringify(msg.cta) : null, msg.data ? JSON.stringify(msg.data) : null,
+         msg.startsAt ?? null, msg.endsAt ?? null, msg.dismissible ?? true],
+      );
+    }
   }
 }
 

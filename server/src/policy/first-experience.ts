@@ -13,6 +13,8 @@
  *     of utility views and utility tools (`custom`), or none (`none`).
  *   - `welcome`: standard Lolly welcome (`default`), an organisation welcome
  *     notice (`custom`), or no welcome notice (`none`).
+ *   - `firstPiece`: standard first-minute starter tile (`default`), turned off
+ *     (`off`), or a chosen tool and optional template (`custom`).
  *
  * All strings are plain text (never markup) and links are restricted to safe
  * relative, hash or HTTP(S) destinations.
@@ -27,6 +29,7 @@ export type FirstExperienceViewMode = 'user' | 'default' | 'locked';
 export type FeaturedToolsMode = 'pack' | 'custom' | 'none';
 export type FeaturedUtilitiesMode = 'default' | 'custom' | 'none';
 export type WelcomeNoticeMode = 'default' | 'custom' | 'none';
+export type FirstPieceMode = 'default' | 'off' | 'custom';
 
 export interface FirstExperienceThemePolicy {
   mode: FirstExperienceThemeMode;
@@ -51,12 +54,19 @@ export interface WelcomeNoticePolicy {
   ctaHref?: string;
 }
 
+export interface FirstPiecePolicy {
+  mode: FirstPieceMode;
+  toolId?: string;
+  templateId?: string;
+}
+
 export interface FirstExperiencePolicy {
   theme: FirstExperienceThemePolicy;
   defaultView: FirstExperienceViewPolicy;
   featuredTools: FeaturedItemsPolicy<FeaturedToolsMode>;
   featuredUtilities: FeaturedItemsPolicy<FeaturedUtilitiesMode>;
   welcome: WelcomeNoticePolicy;
+  firstPiece: FirstPiecePolicy;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -68,6 +78,7 @@ export interface FirstExperienceExport {
   featuredTools?: FeaturedItemsPolicy<FeaturedToolsMode>;
   featuredUtilities?: FeaturedItemsPolicy<FeaturedUtilitiesMode>;
   welcome?: WelcomeNoticePolicy;
+  firstPiece?: FirstPiecePolicy;
 }
 
 /** Projected wire shape inside GET /api/v1/org-config. */
@@ -86,8 +97,11 @@ const VIEW_MODES = new Set<string>(['user', 'default', 'locked']);
 const TOOL_MODES = new Set<string>(['pack', 'custom', 'none']);
 const UTILITY_MODES = new Set<string>(['default', 'custom', 'none']);
 const WELCOME_MODES = new Set<string>(['default', 'custom', 'none']);
+const FIRST_PIECE_MODES = new Set<string>(['default', 'off', 'custom']);
 
 const TOOL_SLUG = /^[a-z0-9][a-z0-9-]*$/;
+const FIRST_PIECE_TOOL_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const FIRST_PIECE_TEMPLATE_SLUG = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 
 /** Built-in utility views in the Lolly web shell (`view:<id>`). */
 export const BUILTIN_UTILITY_VIEWS: ReadonlyArray<{ id: string; name: string; description: string }> = [
@@ -111,6 +125,7 @@ export const DEFAULT_FIRST_EXPERIENCE: FirstExperiencePolicy = {
   featuredTools: { mode: 'pack' },
   featuredUtilities: { mode: 'default' },
   welcome: { mode: 'default' },
+  firstPiece: { mode: 'default' },
 };
 
 const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -137,7 +152,7 @@ export function normalizeFirstExperience(
   meta?: { updatedAt?: string; updatedBy?: string },
 ): NormalizeFirstExperienceResult {
   if (!isRec(raw)) return { ok: false, field: 'policy', reason: 'Expected a JSON object.' };
-  const allowedTop = new Set(['theme', 'defaultView', 'featuredTools', 'featuredUtilities', 'welcome', 'updatedAt', 'updatedBy']);
+  const allowedTop = new Set(['theme', 'defaultView', 'featuredTools', 'featuredUtilities', 'welcome', 'firstPiece', 'updatedAt', 'updatedBy']);
   for (const k of Object.keys(raw)) {
     if (!allowedTop.has(k)) return { ok: false, field: k, reason: `Unknown field "${k}".` };
   }
@@ -282,6 +297,41 @@ export function normalizeFirstExperience(
     }
   }
 
+  // 6. firstPiece
+  let firstPiece: FirstPiecePolicy = { mode: 'default' };
+  if (raw.firstPiece !== undefined) {
+    if (!isRec(raw.firstPiece) || typeof raw.firstPiece.mode !== 'string' || !FIRST_PIECE_MODES.has(raw.firstPiece.mode)) {
+      return { ok: false, field: 'firstPiece', reason: 'firstPiece.mode must be "default", "off" or "custom".' };
+    }
+    const mode = raw.firstPiece.mode as FirstPieceMode;
+    if (mode === 'custom') {
+      const toolId = typeof raw.firstPiece.toolId === 'string' ? raw.firstPiece.toolId.trim() : '';
+      if (!toolId || !FIRST_PIECE_TOOL_SLUG.test(toolId)) {
+        return { ok: false, field: 'firstPiece.toolId', reason: 'Enter a lowercase tool slug (1 to 64 characters) for a custom starter piece.' };
+      }
+      let templateId: string | undefined;
+      if (raw.firstPiece.templateId !== undefined) {
+        if (typeof raw.firstPiece.templateId !== 'string') {
+          return { ok: false, field: 'firstPiece.templateId', reason: 'Starter template ID must be a string slug.' };
+        }
+        const trimmedTemplate = raw.firstPiece.templateId.trim();
+        if (trimmedTemplate) {
+          if (!FIRST_PIECE_TEMPLATE_SLUG.test(trimmedTemplate)) {
+            return { ok: false, field: 'firstPiece.templateId', reason: 'Starter template slug may use lowercase letters, numbers, hyphens and underscores (up to 64 characters).' };
+          }
+          templateId = trimmedTemplate;
+        }
+      }
+      firstPiece = {
+        mode: 'custom',
+        toolId,
+        ...(templateId ? { templateId } : {}),
+      };
+    } else {
+      firstPiece = { mode };
+    }
+  }
+
   const updatedAt = meta?.updatedAt ?? (typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined);
   const updatedBy = meta?.updatedBy ?? (typeof raw.updatedBy === 'string' ? raw.updatedBy : undefined);
   return {
@@ -292,6 +342,7 @@ export function normalizeFirstExperience(
       featuredTools,
       featuredUtilities,
       welcome,
+      firstPiece,
       ...(updatedAt ? { updatedAt } : {}),
       ...(updatedBy ? { updatedBy } : {}),
     },
@@ -306,6 +357,7 @@ export function hasFirstExperienceOpinion(p: FirstExperiencePolicy | FirstExperi
   if (p.featuredTools && p.featuredTools.mode !== 'pack') return true;
   if (p.featuredUtilities && p.featuredUtilities.mode !== 'default') return true;
   if (p.welcome && p.welcome.mode !== 'default') return true;
+  if (p.firstPiece && p.firstPiece.mode !== 'default') return true;
   return false;
 }
 
@@ -322,6 +374,7 @@ export function firstExperienceExport(p: FirstExperiencePolicy | null | undefine
       ? { featuredUtilities: p.featuredUtilities.items ? { mode: p.featuredUtilities.mode, items: [...p.featuredUtilities.items] } : { mode: p.featuredUtilities.mode } }
       : {}),
     ...(p.welcome.mode !== 'default' ? { welcome: { ...p.welcome } } : {}),
+    ...(p.firstPiece && p.firstPiece.mode !== 'default' ? { firstPiece: { ...p.firstPiece } } : {}),
   };
 }
 
@@ -362,6 +415,18 @@ export function projectFirstExperience(
 
   if (!opts?.programmeScoped && p.welcome.mode !== 'default') {
     out.welcome = { ...p.welcome };
+  }
+
+  if (!opts?.programmeScoped && p.firstPiece && p.firstPiece.mode !== 'default') {
+    if (p.firstPiece.mode === 'off') {
+      out.firstPiece = { mode: 'off' };
+    } else if (p.firstPiece.mode === 'custom' && p.firstPiece.toolId && isToolVisible(p.firstPiece.toolId)) {
+      out.firstPiece = {
+        mode: 'custom',
+        toolId: p.firstPiece.toolId,
+        ...(p.firstPiece.templateId ? { templateId: p.firstPiece.templateId } : {}),
+      };
+    }
   }
 
   return Object.keys(out).length ? out : undefined;

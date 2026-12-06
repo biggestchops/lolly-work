@@ -73,6 +73,33 @@ test('normalizeFirstExperience validates theme, starting view, featured shelves 
   }).ok, false);
   assert.equal(normalizeFirstExperience({ featuredTools: { mode: 'custom', items: [] } }).ok, false);
   assert.equal(normalizeFirstExperience({ theme: { mode: 'default' } }).ok, false);
+
+  // firstPiece validation and stripping on non-custom modes
+  const pieceOff = normalizeFirstExperience({ firstPiece: { mode: 'off', toolId: 'design', templateId: 'hero_1' } });
+  assert.equal(pieceOff.ok, true);
+  if (pieceOff.ok) {
+    assert.deepEqual(pieceOff.policy.firstPiece, { mode: 'off' });
+    assert.equal(hasFirstExperienceOpinion(pieceOff.policy), true);
+    assert.deepEqual(firstExperienceExport(pieceOff.policy), { firstPiece: { mode: 'off' } });
+  }
+  const pieceDefault = normalizeFirstExperience({ firstPiece: { mode: 'default', toolId: 'design' } });
+  assert.equal(pieceDefault.ok, true);
+  if (pieceDefault.ok) {
+    assert.deepEqual(pieceDefault.policy.firstPiece, { mode: 'default' });
+    assert.equal(hasFirstExperienceOpinion(pieceDefault.policy), false);
+    assert.equal(firstExperienceExport(pieceDefault.policy), undefined);
+  }
+  const pieceCustom = normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'design', templateId: 'social_card-1' } });
+  assert.equal(pieceCustom.ok, true);
+  if (pieceCustom.ok) {
+    assert.deepEqual(pieceCustom.policy.firstPiece, { mode: 'custom', toolId: 'design', templateId: 'social_card-1' });
+  }
+  assert.equal(normalizeFirstExperience({ firstPiece: { mode: 'always' } }).ok, false);
+  assert.equal(normalizeFirstExperience({ firstPiece: { mode: 'custom' } }).ok, false);
+  assert.equal(normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'Bad_Slug' } }).ok, false);
+  assert.equal(normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'a'.repeat(65) } }).ok, false);
+  assert.equal(normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'design', templateId: 'BAD TEMPLATE' } }).ok, false);
+  assert.equal(normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'design', templateId: 't'.repeat(65) } }).ok, false);
 });
 
 test('assembleOrgConfig omits firstExperience at defaults, filters hidden tools, and bumps policyVersion on change', () => {
@@ -132,6 +159,37 @@ test('assembleOrgConfig omits firstExperience at defaults, filters hidden tools,
   assert.deepEqual(partnerCfg.firstExperience, {
     theme: { mode: 'default', value: 'dark' },
   });
+
+  // firstPiece projection: visible custom tool projects, hidden custom tool falls back to omitting firstPiece, programmeScoped omits firstPiece
+  const visiblePiece = normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'design', templateId: 'welcome_1' } });
+  assert.equal(visiblePiece.ok, true);
+  if (visiblePiece.ok) {
+    assert.deepEqual(
+      assembleOrgConfig({ config: CONFIG, user: member(), overlays, firstExperience: visiblePiece.policy, inboxUnread: 0 }).firstExperience,
+      { firstPiece: { mode: 'custom', toolId: 'design', templateId: 'welcome_1' } },
+    );
+    assert.equal(
+      assembleOrgConfig({ config: CONFIG, user: member(['partner', 'programme-resellers']), overlays, firstExperience: visiblePiece.policy, inboxUnread: 0 }).firstExperience,
+      undefined,
+    );
+  }
+  const hiddenPiece = normalizeFirstExperience({ firstPiece: { mode: 'custom', toolId: 'secret-tool', templateId: 'secret_tpl' } });
+  assert.equal(hiddenPiece.ok, true);
+  if (hiddenPiece.ok) {
+    assert.equal(
+      assembleOrgConfig({ config: CONFIG, user: member(), overlays, firstExperience: hiddenPiece.policy, inboxUnread: 0 }).firstExperience,
+      undefined,
+      'hidden custom tool falls back to default rather than exposing a hidden tool ID',
+    );
+  }
+  const offPiece = normalizeFirstExperience({ firstPiece: { mode: 'off' } });
+  assert.equal(offPiece.ok, true);
+  if (offPiece.ok) {
+    assert.deepEqual(
+      assembleOrgConfig({ config: CONFIG, user: member(), overlays, firstExperience: offPiece.policy, inboxUnread: 0 }).firstExperience,
+      { firstPiece: { mode: 'off' } },
+    );
+  }
 });
 
 test('ConfigDocument exports, validates, diffs, applies and prunes firstExperience without altering default hashes', async () => {
@@ -146,6 +204,7 @@ test('ConfigDocument exports, validates, diffs, applies and prunes firstExperien
       theme: { mode: 'locked', value: 'brand' },
       featuredTools: { mode: 'none' },
       welcome: { mode: 'none' },
+      firstPiece: { mode: 'custom', toolId: 'design', templateId: 'starter_card' },
     },
   };
   const validated = validateConfigDocument(rawWithFe);
@@ -161,6 +220,7 @@ test('ConfigDocument exports, validates, diffs, applies and prunes firstExperien
   assert.equal(stored?.theme.value, 'brand');
   assert.equal(stored?.featuredTools.mode, 'none');
   assert.equal(stored?.welcome.mode, 'none');
+  assert.deepEqual(stored?.firstPiece, { mode: 'custom', toolId: 'design', templateId: 'starter_card' });
 
   // Prune back to empty document restores exact original canonical hash
   const exportedAfter = await buildConfigDocument(emptyStore);
@@ -253,7 +313,22 @@ test('Console First-use experience view edits and saves theme, welcome notice an
       featuredTools: { mode: 'custom', items: ['qr', 'design'] },
       featuredUtilities: { mode: 'default' },
       welcome: { mode: 'custom', title: 'Welcome to SUSE Studio' },
+      firstPiece: { mode: 'default' },
     });
+
+    // Configure First-minute starter tile to Custom tool & template and save
+    const firstPieceMode = doc.querySelector('select[aria-label="First-minute starter tile"]') as Ctl;
+    firstPieceMode.value = 'custom';
+    firstPieceMode.dispatchEvent(new dom.window.Event('change'));
+    const starterTool = doc.querySelector('input[aria-label="Starter tool slug"]') as Ctl;
+    starterTool.value = 'design';
+    starterTool.dispatchEvent(new dom.window.Event('input'));
+    const starterTemplate = doc.querySelector('input[aria-label="Starter template slug"]') as Ctl;
+    starterTemplate.value = 'intro_card';
+    starterTemplate.dispatchEvent(new dom.window.Event('input'));
+    assert.equal(saveBtn.disabled, false);
+    await saveBtn.onclick!();
+    assert.deepEqual((savedBody as Record<string, unknown> | null)?.firstPiece, { mode: 'custom', toolId: 'design', templateId: 'intro_card' });
   } finally {
     dom.window.close();
   }

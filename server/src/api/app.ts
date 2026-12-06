@@ -156,7 +156,7 @@ import { registerFileRoutes } from '../uploads/file-routes.ts';
 import { createFileReference, creationRefusal, fileWire, FORMAT_TYPES, optimizeReport } from '../uploads/files.ts';
 import { liveUpload, readUploadReference, removeUpload, removeUploadsOwnedBy, uploadOwner, uploadPolicy, UploadReferenceError, type UploadRecord } from '../uploads/scoped.ts';
 import { effectiveAccessFor } from '../projects/effective-access.ts';
-import { buildShareMessage, createWindowQuota, mergeInvitationProject, nameWithoutEmail, roleAbove } from '../projects/sharing.ts';
+import { buildShareMessage, createWindowQuota, mergeInvitationProject, nameWithoutEmail, roleAbove, shareMessageId } from '../projects/sharing.ts';
 import { approversFor, closeRequestsOnAccess } from '../access/requests.ts';
 import type { ProjectRequestWire } from '../access/types.ts';
 import { inviteDomainAllowed, mayInviteNewPeople, resolveInvitePolicy } from '../policy/invites.ts';
@@ -295,7 +295,7 @@ import type { Profile } from '../render/contract.ts';
 import { ScryptBusyError, hashPassword, openSecret, randomId, sameString, scryptQueueFull, sealSecret, secretFingerprint, sha256Hex, verifyPassword } from '../lib/crypto.ts';
 import { demoLandingHtml } from '../lib/demo-landing.ts';
 import { sanitizeEvent, summarize, type RawEvent } from '../telemetry/ingest.ts';
-import { targetedMessages, type Message } from '../inbox/target.ts';
+import { messageAwaits, retireApprovalNotices, targetedMessages, type Message } from '../inbox/target.ts';
 import { accessibleNotices, listAccessibleNotices } from '../inbox/comment-notices.ts';
 import { parseClientHeader } from '../fleet/client-header.ts';
 import { verifyChain, deriveAuditMacKey, type AuditEventBody } from '../audit/chain.ts';
@@ -3522,7 +3522,7 @@ export function buildApp(deps: AppDeps): App {
       inboxMessages(user, grants, { ...(client?.shell ? { shell: client.shell } : {}), ...(client?.engine ? { engine: client.engine } : {}) }),
       listAccessibleNotices({ store, config }, user, { grants }),
     ]);
-    const msgs = [...shown, ...notices];
+    const msgs = [...shown, ...notices].map((m) => ({ ...m, awaits: messageAwaits(m) }));
     const etag = `"ib-${sha256Hex(JSON.stringify(msgs)).slice(0, 16)}"`;
     const headers = { etag, 'cache-control': 'private, no-cache' };
     const asked = String(req.headers['if-none-match'] ?? '').split(',').map((t) => t.trim().replace(/^W\//, ''));
@@ -4614,6 +4614,7 @@ export function buildApp(deps: AppDeps): App {
           title: `Approval requested: Deliver ${name} to ${destination.label}`,
           body: `${await askerOf(user)} asked for review on the “${step.name}” step.`,
           cta: { label: 'Review', url: '/admin#/approvals' },
+          data: { approvalId, stepIndex: String(approval!.stepIndex) },
           dismissible: true,
         });
         const reviewers = (await store.listUsers()).filter((candidate) =>
@@ -4844,6 +4845,7 @@ export function buildApp(deps: AppDeps): App {
           title: `Approval requested: Deliver ${name} to ${destination.label}`,
           body: `${await askerOf(user)} asked for review on the “${step.name}” step.`,
           cta: { label: 'Review', url: '/admin#/approvals' },
+          data: { approvalId, stepIndex: String(approval!.stepIndex) },
           dismissible: true,
         });
         const reviewers = (await store.listUsers()).filter((candidate) =>
@@ -6341,7 +6343,7 @@ export function buildApp(deps: AppDeps): App {
   router.add('GET', '/api/v1/messages', async (req, res) => {
     if (!(await requireAction(req, res, 'message.send'))) return;
     const [messages, counts] = [await store.listMessages(), await store.ackCounts()];
-    sendJson(res, 200, { messages: messages.map((m) => ({ ...m, acks: counts.get(m.id) ?? 0 })) });
+    sendJson(res, 200, { messages: messages.map((m) => ({ ...m, awaits: messageAwaits(m), acks: counts.get(m.id) ?? 0 })) });
   });
 
   router.add('POST', '/api/v1/messages', async (req, res) => {
@@ -6699,7 +6701,7 @@ export function buildApp(deps: AppDeps): App {
         title: `Approval requested: ${approval.title}`,
         body: `${asker} asked for your review on the “${step0.name}” step.`,
         cta: { label: 'Review', url: '/admin#/approvals' },
-        data: { kind: 'export-review', approvalId: approval.id },
+        data: { kind: 'export-review', approvalId: approval.id, stepIndex: String(approval.stepIndex) },
         dismissible: true,
       });
     }
@@ -6986,7 +6988,7 @@ export function buildApp(deps: AppDeps): App {
         title: `Approval requested: ${approval.title}`,
         body: `${user.email} asked for your review on the “${currentStep(approval)?.name ?? 'first'}” step.`,
         cta: { label: 'Review', url: '/admin#/approvals' },
-        ...(approval.exportReview ? { data: { kind: 'export-review', approvalId: approval.id } } : {}),
+        data: { ...(approval.exportReview ? { kind: 'export-review' } : {}), approvalId: approval.id, stepIndex: String(approval.stepIndex) },
         dismissible: true,
       });
     }
@@ -7126,6 +7128,7 @@ export function buildApp(deps: AppDeps): App {
     next = written;
     await audit(`user:${user.id}`, body.action === 'approve' ? 'approval.approve' : 'approval.reject',
       `approval:${next.id}`, { state: next.state, step: approval.stepIndex });
+    await retireApprovalNotices(store, next.id, isTerminal(next.state) ? {} : { completedBeforeStep: next.stepIndex, actorId: user.id });
     // The decision stands whatever happens next. A failure here leaves the file
     // unsettled, and the first download settles it.
     if (next.state === 'approved' && next.exportReview && !next.exportReview.removedAt) {
@@ -7150,7 +7153,7 @@ export function buildApp(deps: AppDeps): App {
         title: `Approval ${next.state}: ${next.title}`,
         body: `${displayName(user)} ${next.state} your request${comment ? `: “${comment}”` : '.'}`,
         cta: { label: next.exportReview && next.state === 'approved' ? 'Get the approved file' : 'View', url: '/admin#/approvals' },
-        ...(next.exportReview ? { data: { kind: 'export-review', approvalId: next.id } } : {}),
+        data: { ...(next.exportReview ? { kind: 'export-review' } : {}), approvalId: next.id, state: next.state },
         dismissible: true,
       });
       const creator = await store.getUser(next.createdBy);
@@ -7197,6 +7200,7 @@ export function buildApp(deps: AppDeps): App {
       catch (error) { console.error(`[approvals] the withdrawn file of ${next.id} is not deleted yet; the retention sweep finishes it: ${(error as Error).message}`); }
     }
     await audit(user.id.startsWith('svc_') ? `service:${user.id}` : `user:${user.id}`, 'approval.withdraw', `approval:${next.id}`, { state: next.state });
+    await retireApprovalNotices(store, next.id);
     // Withdrawing the review of a catalog submission returns the asset too:
     // leaving it `submitted` behind a closed approval would strand it.
     await settleAssetSubmission(next, user.id);
@@ -10220,6 +10224,7 @@ export function buildApp(deps: AppDeps): App {
     next = written;
     await audit(`user:${user.id}`, body.action === 'approve' ? 'approval.approve' : 'approval.reject',
       `approval:${next.id}`, { state: next.state, step: approval.stepIndex });
+    await retireApprovalNotices(store, next.id, isTerminal(next.state) ? {} : { completedBeforeStep: next.stepIndex, actorId: user.id });
     if (isTerminal(next.state)) await settleAssetSubmission(next, user.id);
     const settled = await store.getInstanceAsset(rec.id);
     sendJson(res, 200, {
@@ -11583,6 +11588,9 @@ export function buildApp(deps: AppDeps): App {
     const project = await store.getProject(ctx.params.id as string);
     if (!project) return sendError(res, 404, 'NOT_FOUND', 'no such project');
     if (!projectAllows(res, await projectAccessOf(user, project), 'viewer', 'project')) return;
+    if (user.id && !user.id.startsWith('svc_') && !agentRequests.principal(req)) {
+      await store.ackMessage(shareMessageId(project.id, user.id), user.id);
+    }
     const sessions = await store.listSessionSummaries(project.id);
     const names = await namesFor(sessions.map((s) => s.updatedBy));
     sendJson(res, 200, { sessions: sessions.map((s) => sessionListRow(s, names)) });
