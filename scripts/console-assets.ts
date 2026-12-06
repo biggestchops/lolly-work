@@ -27,13 +27,16 @@ function renderBundle(dir: string): Map<string, Buffer> {
   const distDir = join(dir, 'dist');
   const outputs = new Map<string, Buffer>();
   const js = esbuild.buildSync({
-    entryPoints: [join(dir, 'app.js')],
+    // Paths are given from the console directory, so chunk names do not change
+    // with where the directory sits (a packaged copy must check the same).
+    absWorkingDir: resolve(dir),
+    entryPoints: ['app.js'],
     bundle: true,
     splitting: true,
     minify: true,
     format: 'esm',
     target: ['es2022'],
-    outdir: distDir,
+    outdir: 'dist',
     entryNames: '[name]',
     chunkNames: '[name]-[hash]',
     write: false,
@@ -43,11 +46,12 @@ function renderBundle(dir: string): Map<string, Buffer> {
     outputs.set(basename(out.path), Buffer.from(out.contents));
   }
   const css = esbuild.buildSync({
-    entryPoints: [join(dir, 'styles.css')],
+    absWorkingDir: resolve(dir),
+    entryPoints: ['styles.css'],
     bundle: true,
     minify: true,
     external: ['/admin/*', '*.woff2', '*.woff', '*.ttf', '*.png', '*.svg', '*.ico'],
-    outfile: join(distDir, 'styles.css'),
+    outfile: 'dist/styles.css',
     write: false,
     logLevel: 'warning',
   });
