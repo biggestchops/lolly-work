@@ -96,6 +96,8 @@ export function matchesShowIf(showIf: ShowIf | undefined, values: Record<string,
 export interface SelectOption {
   value: string;
   label?: string;
+  /** Legacy option values accepted on input and normalized to `value` (plan 378 M9). */
+  aliases?: string[];
   /** Offer this option only while the model matches (same shape and semantics as
    *  an input's showIf). A visibility overlay: the option that is currently
    *  selected stays offered whatever this says, so a saved session or a link never
@@ -254,6 +256,8 @@ export interface InputSpec {
   minLength?: number;
   pattern?: string;
   rows?: number;
+  /** Marks the default as illustrative sample copy (Plan 378 D9a). */
+  sample?: boolean;
   // number
   min?: number;
   max?: number;
@@ -487,16 +491,34 @@ export function syntheticInputs(manifest: InputManifest): InputSpec[] {
  * @param manifest the tool manifest (inputs + render option slice)
  * @param opts.profile  user profile, for bindToProfile resolution
  * @param opts.initial  initial values (from saved state or URL)
+ * @param opts.defaults  validated design-system defaults, below profile and initial values
  */
+const CONTENT_INPUT_TYPES = new Set<InputType>([
+  'text', 'longtext', 'url', 'table', 'blocks', 'asset', 'file', 'date', 'datetime-local',
+]);
+
 export function buildInputModel(
   manifest: InputManifest,
-  { profile = {}, initial = {} }: { profile?: ProfileValues; initial?: Record<string, InputValue> } = {},
+  { profile = {}, initial = {}, defaults = {} }: { profile?: ProfileValues; initial?: Record<string, InputValue>; defaults?: Record<string, InputValue> } = {},
 ): InputModelItem[] {
   const declared = manifest.inputs ?? [];
   const synthetic = syntheticInputs(manifest);
+  const hasExplicitContent = declared.some(
+    input => Object.hasOwn(initial, input.id) && initial[input.id] !== undefined && CONTENT_INPUT_TYPES.has(input.type),
+  );
 
   return [...declared, ...synthetic].map(input => {
-    let value = resolveInitialValue(input, profile, initial);
+    const useDefault = !Object.hasOwn(initial, input.id) && Object.hasOwn(defaults, input.id)
+      && !(input.bindToProfile && profile[input.bindToProfile] !== undefined);
+    const blankSample = hasExplicitContent
+      && input.sample === true
+      && (input.type === 'text' || input.type === 'longtext')
+      && !Object.hasOwn(initial, input.id)
+      && !useDefault
+      && !(input.bindToProfile && profile[input.bindToProfile] !== undefined);
+    let value = blankSample
+      ? ''
+      : resolveInitialValue(input, profile, useDefault ? { ...initial, [input.id]: defaults[input.id]! } : initial);
     if (input.type === 'color' || input.type === 'blocks') {
       const fallback = defaultForType(input.type);
       const base = { ...input, value: fallback, isDirty: false, control: pickControl(input) };
@@ -508,11 +530,34 @@ export function buildInputModel(
     return {
       ...input,
       value,
-      isDirty: input.id in initial,
+      isDirty: input.id in initial || useDefault,
       control: pickControl(input),
       ...(!isTokenValue(value) && ['color', 'number', 'text', 'longtext', 'select'].includes(input.type) && isAlias(previous) && previous.length <= 1024 ? { restoreTokenRef: previous } : {}),
     };
   });
+}
+
+/**
+ * Resolve a select input value against declared options and their legacy
+ * `aliases` (plan 378 M9). Returns the canonical `option.value` when matched,
+ * or null when no option or alias matches.
+ */
+export function resolveSelectOptionValue(
+  options: readonly SelectOption[] | undefined,
+  value: unknown,
+): string | null {
+  if (!Array.isArray(options) || options.length === 0) return null;
+  if (typeof value === 'object' && value !== null) return null;
+  const raw = String(value);
+  for (const option of options) {
+    if (String(option?.value) === raw) return option.value;
+  }
+  for (const option of options) {
+    if (Array.isArray(option?.aliases) && option.aliases.some((alias: string) => String(alias) === raw)) {
+      return option.value;
+    }
+  }
+  return null;
 }
 
 function resolveInitialValue(
@@ -543,7 +588,14 @@ function resolveInitialValue(
     if (v) return v;
     return normalizeTableValue(input.default) ?? { columns: [], rows: [] };
   }
-  if (input.id in initial) return initial[input.id] ?? null;
+  if (input.id in initial) {
+    const raw = initial[input.id] ?? null;
+    if (input.type === 'select' && input.options?.length && !input.brandFonts && raw !== null && !isTokenValue(raw)) {
+      const canonical = resolveSelectOptionValue(input.options, raw);
+      if (canonical !== null) return canonical;
+    }
+    return raw;
+  }
   const bound = input.bindToProfile ? profile[input.bindToProfile] : undefined;
   if (input.bindToProfile && bound !== undefined) {
     return bound;
@@ -686,7 +738,7 @@ function constrain(input: InputModelItem, value: InputValue, options?: InputWrit
     const options = input.options;
     if (!Array.isArray(options) || options.length === 0 || input.brandFonts === true) return value;
     if (typeof value === 'object' && value !== null) return input.value;   // never an object
-    return options.some(o => String(o?.value) === String(value)) ? value : input.value;
+    return resolveSelectOptionValue(options, value) ?? input.value;
   }
   if (input.type === 'boolean') {
     if (typeof value === 'boolean') return value;

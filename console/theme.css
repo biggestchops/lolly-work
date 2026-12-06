@@ -23,10 +23,24 @@
   font-display: swap;
 }
 @font-face {
+  font-family: 'SUSE';
+  src: url('/admin/fonts/SUSE-Italic[wght].woff2') format('woff2-variations');
+  font-weight: 100 800;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
   font-family: 'SUSE Mono';
   src: url('/admin/fonts/SUSEMono[wght].woff2') format('woff2-variations');
   font-weight: 100 900;
   font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'SUSE Mono';
+  src: url('/admin/fonts/SUSEMono-Italic[wght].woff2') format('woff2-variations');
+  font-weight: 100 900;
+  font-style: italic;
   font-display: swap;
 }
 
@@ -57,6 +71,7 @@
   --baseline: hsl(214 28% 84%);                /* control borders — shell --border/--input */
   --hairline: rgba(2, 6, 23, 0.10);            /* faint card/tooltip/panel border (NOT the focus ring — that's --accent) */
   --accent: var(--pack-accent-light, hsl(171 62% 12%)); /* shell --primary (dark teal #0c322c); white text ~15:1 */
+  --accent-text: var(--pack-accent-text-light, var(--accent));
   --on-accent: var(--pack-on-accent-light, #fff); /* primary-button text — flips to black for a light accent */
   --series-1: #2a78d6;
   --series-2: #eb6834;
@@ -69,14 +84,14 @@
   /* Shape scale — the shell's rounded 1rem corner (tokens.css --radius) on
      everything; controls take a slightly tighter cut so dense rows stay calm. */
   --radius: 1rem;                          /* the one shape knob, as in the shell */
-  --radius-sm: calc(var(--radius) * .7);   /* controls: buttons, inputs, nav links, tooltip */
+  --radius-sm: calc(var(--radius) * .5);   /* controls: buttons, inputs, nav links, tooltip */
   --radius-lg: calc(var(--radius) * 1.25); /* elevated surfaces: sign-in card */
-  --radius-pill: 99px;                     /* chips, badges: a clamped pill, not a step on the scale */
+  --radius-pill: calc(var(--radius) * 999); /* chips, badges: follows --radius so 0 stays square */
   /* The shell's select chevron + embossed-control shadows, declared once. */
   --field-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23888888' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
   /* One white-alpha top light for every embossed control, like the shell's
      --bevel; depth is then a step on the shadow ramp, not a fourth alpha. */
-  --bevel: inset 0 1px #fff2;
+  --bevel: inset 0 1px hsl(0 0% 100% / .1);
   --emboss: var(--bevel), 0 1px 3px #0002;                   /* resting field, the shell's shadow-1 */
   --emboss-hover: var(--bevel), var(--shadow-pop);           /* hover LIFTS, the shell's shadow-2 */
   --emboss-btn: var(--bevel), 0 1px 3px #0002;               /* resting button, the same object as a field */
@@ -96,11 +111,12 @@
     --surface: var(--pack-surface-dark, hsl(222 47% 7%));
     --ink: hsl(213 31% 91%);
     --ink-2: hsl(215 22% 75%);
-    --muted: hsl(215 20% 65%);           /* shell dark --muted-foreground — AA on the navy plane */
+    --muted: hsl(215 20% 76%);           /* shell dark --muted-foreground (APCA floor on muted/card) */
     --grid: hsl(217 33% 14%);
     --baseline: hsl(217 33% 18%);
     --hairline: rgba(255, 255, 255, 0.10);
     --accent: var(--pack-accent-dark, hsl(151 57% 46%)); /* shell dark --primary (mid green #30ba78) */
+    --accent-text: var(--pack-accent-text-dark, var(--accent));
     --on-accent: var(--pack-on-accent-dark, hsl(171 62% 5%)); /* dark teal ink over the green, per the shell */
     --series-1: #3987e5;
     --series-2: #d95926;
@@ -118,11 +134,12 @@
   --surface: var(--pack-surface-dark, hsl(222 47% 7%));
   --ink: hsl(213 31% 91%);
   --ink-2: hsl(215 22% 75%);
-  --muted: hsl(215 20% 65%);
+  --muted: hsl(215 20% 76%);
   --grid: hsl(217 33% 14%);
   --baseline: hsl(217 33% 18%);
   --hairline: rgba(255, 255, 255, 0.10);
   --accent: var(--pack-accent-dark, hsl(151 57% 46%));
+  --accent-text: var(--pack-accent-text-dark, var(--accent));
   --on-accent: var(--pack-on-accent-dark, hsl(171 62% 5%));
   --series-1: #3987e5;
   --series-2: #d95926;
@@ -146,6 +163,7 @@
      over teal-tinted near-black surfaces (shell [data-theme="brand"]). A pack
      accent swaps the tint wholesale, same construction. */
   --accent: var(--pack-accent-dark, hsl(151 57% 46%));
+  --accent-text: var(--pack-accent-text-dark, var(--accent));
   --on-accent: var(--pack-on-accent-dark, hsl(171 62% 5%));
   --plane: color-mix(in oklab, var(--accent) 24%, #0a0e0d);
   --surface: color-mix(in oklab, var(--accent) 18%, #131817);
@@ -177,7 +195,11 @@
      8 timings in two units. Fold call sites family by family as each is touched. */
   --fs-2xs: 10px; --fs-xs: 11px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 14px; --fs-xl: 16px;
   --sp-1: 2px; --sp-2: 4px; --sp-3: 6px; --sp-4: 8px; --sp-5: 10px; --sp-6: 12px; --sp-7: 16px; --sp-8: 24px;
-  --dur-1: .12s; --dur-2: .18s; --dur-3: .3s;
+  --dur-instant: .075s; --dur-1: .12s; --dur-2: .18s; --dur-3: .3s; --dur-4: .42s;
   --ease-out: cubic-bezier(.32, .72, 0, 1);
+  --ease-in: cubic-bezier(.64, 0, .78, 0);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+  --ease-spring-snappy: linear(0, .452 7.8%, .803 16.1%, 1.008 24.9%, 1.076 31.8%, 1.059 41.2%, 1.016 54.8%, .998 72%, 1);
+  --ease-spring-gentle: linear(0, .291 8.4%, .598 17.6%, .835 27.3%, .978 37.3%, 1.036 47.4%, 1.028 60.2%, 1.006 76.8%, 1);
   --track-label: .06em;
 }

@@ -63,3 +63,41 @@ test('CSV uses filtered data and clean labels, excluding action buttons and sort
     assert.equal(text.replace(/^\ufeff/, ''), 'Name,Size,Visibility\r\nEntry 10,10 files,Team');
   } finally { dom.window.close(); }
 });
+
+test('lazy dataTable renders only the visible page of rows and sorts/filters without materializing hidden pages', () => {
+  const dom = new JSDOM('<div id="app"></div><div id="live"></div><div id="tip"></div>', { runScripts: 'outside-only' });
+  const w = dom.window; w.compareValues = compareValues; w.requestAnimationFrame = (fn: () => void) => setTimeout(fn, 0);
+  w.eval(`${source}\nwindow.helpers = {dataTable,el};`);
+  try {
+    const { dataTable, el } = w.helpers;
+    const items = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `Asset ${String(i + 1).padStart(3, '0')}`, kind: i % 2 ? 'image' : 'icon' }));
+    let renderedCount = 0;
+    const table = dataTable(['Name', { label: 'ID', num: true }, 'Kind'], items, {
+      filter: true,
+      paginate: true,
+      renderRow: (item: { id: number; name: string; kind: string }) => {
+        renderedCount += 1;
+        return el('tr', {}, el('td', {}, item.name), el('td', { 'data-sort': item.id }, String(item.id)), el('td', {}, item.kind));
+      },
+      sortValues: (item: { id: number; name: string; kind: string }) => [item.name, String(item.id), item.kind],
+      searchText: (item: { id: number; name: string; kind: string }) => `${item.name} ${item.kind}`.toLowerCase(),
+    });
+    w.document.body.append(table);
+    assert.equal(renderedCount, 25, 'initial mount renders only page 1 (25 rows)');
+    assert.equal(table.querySelectorAll('tbody tr').length, 25);
+
+    // Reverse sort on ID materializes only the top 25 from the tail.
+    table.querySelectorAll('.col-sort')[1].click();
+    table.querySelectorAll('.col-sort')[1].click();
+    assert.equal(table.querySelector('tbody tr td').textContent, 'Asset 100');
+    assert.equal(renderedCount, 50, 'only page 1 of original and page 1 of reversed were materialized');
+
+    // Search filters on searchText without materializing non-matching items.
+    const search = table.querySelector('[type=search]');
+    search.value = 'asset 055';
+    search.dispatchEvent(new w.Event('input'));
+    assert.equal(table.querySelectorAll('tbody tr').length, 1);
+    assert.equal(table.querySelector('tbody tr td').textContent, 'Asset 055');
+    assert.equal(renderedCount, 51);
+  } finally { dom.window.close(); }
+});

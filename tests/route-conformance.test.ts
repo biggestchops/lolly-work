@@ -366,7 +366,7 @@ before(async () => {
   owner = login.headers.getSetCookie().find(value => value.startsWith('lw_session='))!.split(';')[0]!;
   const brand = await (await fetch(`http://127.0.0.1:${port}/api/brand`)).json() as { fontsBase: string };
   revision = /^\/api\/brand\/r\/([0-9a-f]{64})\/font\/$/.exec(brand.fontsBase)![1]!;
-  consoleRevision = /\/admin\/app\.js\?v=([0-9a-f]{64})"/.exec(await (await fetch(`http://127.0.0.1:${port}/admin`)).text())![1]!;
+  consoleRevision = /\/admin\/dist\/app\.js\?v=([0-9a-f]{64})"/.exec(await (await fetch(`http://127.0.0.1:${port}/admin`)).text())![1]!;
   const minted = await fetch(`http://127.0.0.1:${port}/api/v1/links`, { method: 'POST', headers: { cookie: owner, 'content-type': 'application/json' },
     body: JSON.stringify({ kind: 'share', target: { toolId: 'swatch', format: 'svg' } }) });
   assert.equal(minted.status, 201);
@@ -453,8 +453,8 @@ test('public, link, dynamic and conditional samples match cachePolicy, and any c
     ['GET /admin', '/admin', {}, 'instance-private', 200],
     ['GET /admin', '/admin', { 'if-none-match': String(consolePage.headers.etag) }, 'instance-private', 304],
     ['GET /admin/*', '/admin/', {}, 'instance-private', 200],
-    ['GET /admin/*', `/admin/app.js?v=${consoleRevision}`, {}, 'public-immutable', 200],
-    ['GET /admin/*', `/admin/styles.css?v=${consoleRevision}`, {}, 'public-immutable', 200],
+    ['GET /admin/*', `/admin/dist/app.js?v=${consoleRevision}`, {}, 'public-immutable', 200],
+    ['GET /admin/*', `/admin/dist/styles.css?v=${consoleRevision}`, {}, 'public-immutable', 200],
     ['GET /admin/*', `/admin/app.js?v=${'0'.repeat(64)}`, {}, 'public-revalidate', 200],
     ['GET /admin/*', '/admin/theme.css', {}, 'public-revalidate', 200],
     ['GET /admin/*', '/admin/theme.css', { 'if-none-match': String(consoleTheme.headers.etag) }, 'public-revalidate', 304],

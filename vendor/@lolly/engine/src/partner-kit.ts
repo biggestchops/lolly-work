@@ -30,6 +30,9 @@ import {
 import { colorToHex, createTokenSet, toSwatch } from './tokens.ts';
 import { colorToHexString, parseColor } from './css-color.ts';
 import { hexToOklch } from './brand-derive.ts';
+import type { BrandPageV1 } from '@lolly-tools/core/brand-page-v1';
+import type { DesignGuestValueV1 } from '@lolly-tools/core/design-tool-v1';
+import type { TokenSet } from './bridge/host-v1.ts';
 
 let validator: ValidateFunction<PartnerKitV1> | undefined;
 function schemaValidator(): ValidateFunction<PartnerKitV1> {
@@ -102,7 +105,7 @@ export function readPartnerKit(input: unknown): PartnerKitV1 | null {
   return result.ok ? result.kit : null;
 }
 
-/** The catalog asset ids a kit's logos name, in surface order (light, dark, mark). */
+/** The catalog asset ids a kit's logos use, in surface order (light, dark, mark, mono). */
 export function partnerKitLogoIds(kit: Pick<PartnerKitV1, 'logos'>): string[] {
   const ids: string[] = [];
   for (const surface of PARTNER_KIT_LOGO_SURFACES) {
@@ -215,6 +218,36 @@ export function partnerKitColoursFromTokens(doc: unknown): PartnerKitColourV1[] 
   return out;
 }
 
+/** Make a kit from a page's stated values and the caller's pinned mark references. No placement rule is inferred. */
+export function partnerKitFromBrandPage(
+  page: Pick<BrandPageV1, 'id' | 'name' | 'usage' | 'revision'>,
+  logos: PartnerKitV1['logos'],
+  tokens: unknown,
+  reference: string,
+): PartnerKitReadResult {
+  const colours: PartnerKitColourV1[] = [];
+  const light = lightThemeName(tokens);
+  const set = createTokenSet(tokens, light ? { theme: light } : {});
+  const paths: ReadonlyArray<[PartnerKitColourRoleV1, readonly string[]]> = [
+    ...TOKEN_SLOT_PATHS, ['text', ['color.semantic.text']], ['surface', ['color.semantic.surface']],
+  ];
+  for (const [role, candidates] of paths) {
+    for (const path of candidates) {
+      const entry = set.get(path);
+      if (entry?.type !== 'color') continue;
+      const value = opaqueHex(toSwatch(entry).value);
+      if (!value) continue;
+      colours.push({ role, name: (namedElsewhere(set, value) ?? ROLE_WORD[role]).slice(0, PARTNER_KIT_MAX_COLOUR_NAME), value });
+      break;
+    }
+  }
+  return checkPartnerKit({
+    schemaVersion: 1, id: page.id, label: page.name, logos, colours,
+    ...(page.usage === undefined ? {} : { usage: page.usage }),
+    source: { kind: 'brand-page', reference, revision: page.revision },
+  });
+}
+
 /** A colour no darker than this, with almost no chroma, is a knockout and not an ink. */
 const WHITE_L = 0.97;
 /** Below this chroma a colour reads as neutral (black, grey or white). */
@@ -269,4 +302,43 @@ export function partnerKitColoursFromInks(colours: readonly string[]): PartnerKi
     out.push({ role, name, value });
   }
   return out;
+}
+
+const GUEST_TOKEN_PREFIX = 'asset.guest.';
+
+/**
+ * Standing guest kit ids from `asset.guest.<role>` tokens in a resolved token set
+ * (plan 388 M4). Colourway overrides resolve automatically through the active token set.
+ */
+export function standingGuestsFromTokens(tokens: TokenSet | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!tokens) return out;
+  const list = typeof tokens.query === 'function' ? tokens.query() : Array.isArray((tokens as { entries?: unknown }).entries) ? (tokens as unknown as { entries: Array<{ path: string; value: unknown }> }).entries : [];
+  for (const entry of list) {
+    if (!entry.path.startsWith(GUEST_TOKEN_PREFIX)) continue;
+    const role = entry.path.slice(GUEST_TOKEN_PREFIX.length).trim();
+    if (!role || typeof entry.value !== 'string') continue;
+    const value = entry.value.trim();
+    if (!value || value.startsWith('{')) continue;
+    out[role] = value;
+  }
+  return out;
+}
+
+/** Turn a partner kit into a guest field value for the requested logo surface. */
+export function guestValueFromKit(
+  kit: PartnerKitV1,
+  opts: { surface?: 'light' | 'dark' | 'mark' | 'mono'; mark?: unknown } = {},
+): DesignGuestValueV1 {
+  const surface = opts.surface ?? 'light';
+  const logo = kit.logos[surface] ?? kit.logos.light ?? kit.logos.dark ?? kit.logos.mark ?? kit.logos.mono;
+  const primary = kit.colours.find(c => c.role === 'primary')?.value ?? kit.colours[0]?.value;
+  const secondary = kit.colours.find(c => c.role === 'secondary')?.value ?? kit.colours.find(c => c.value !== primary)?.value;
+  return {
+    id: kit.id,
+    name: kit.label,
+    short: kit.short ?? kit.label,
+    ...(opts.mark !== undefined ? { mark: opts.mark } : logo ? { mark: logo.id } : {}),
+    ...(primary || secondary ? { colour: { ...(primary ? { primary } : {}), ...(secondary ? { secondary } : {}) } } : {}),
+  };
 }

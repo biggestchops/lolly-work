@@ -600,3 +600,50 @@ test('route changes ask before discarding account edits, and Keep editing retain
   assert.equal(p.main.querySelector('dialog .chk input').checked, true); assert.equal(p.w.location.hash, '#/users');
   assert.ok(!p.calls.some(c => c.method === 'PUT'));
 });
+
+test('account inspector animates interactive close in browsers, and skips animation on reduced motion or route teardown', async () => {
+  for (const [mobile, expectedOut] of [[false, 'translateX(100%)'], [true, 'translateY(100%)']] as const) {
+    const p = page();
+    p.w.matchMedia = (q: string) => ({ matches: q.includes('max-width: 700px') ? mobile : false });
+    const calls: Array<{ frames: any[]; opts: any }> = [];
+    let finishAnim!: () => void;
+    p.w.HTMLDialogElement.prototype.animate = function (frames: any[], opts: any) {
+      calls.push({ frames, opts });
+      return { finished: new Promise<void>(resolve => { finishAnim = resolve; }) };
+    };
+    await p.helpers.viewUsers(p.main, new p.w.URLSearchParams(''));
+    const opener = p.main.querySelector('tr.row-click a'); opener.focus(); opener.click();
+    await pause(20);
+    const dialog = p.main.querySelector('dialog');
+    dialog.querySelector('[aria-label="Close account"]').click();
+    assert.equal(calls.length, 1);
+    const first = calls[0];
+    assert.ok(first);
+    assert.equal(first.frames[1]?.transform, expectedOut);
+    assert.equal(first.opts.duration, 140);
+    assert.equal(dialog.classList.contains('is-closing'), true);
+    assert.equal(p.w.document.documentElement.classList.contains('account-inspector-open'), false);
+    finishAnim();
+    await pause(5);
+    assert.equal(p.main.querySelector('dialog'), null);
+    assert.equal(p.w.document.activeElement, opener);
+  }
+
+  for (const mode of ['reduced', 'hashchange'] as const) {
+    const p = page();
+    p.w.matchMedia = (q: string) => ({ matches: mode === 'reduced' && q.includes('prefers-reduced-motion: reduce') });
+    let animated = 0;
+    p.w.HTMLDialogElement.prototype.animate = () => { animated++; return { finished: Promise.resolve() }; };
+    await p.helpers.viewUsers(p.main, new p.w.URLSearchParams(''));
+    p.main.querySelector('tr.row-click a').click();
+    await pause(20);
+    if (mode === 'hashchange') {
+      p.w.history.replaceState(null, '', '#/tools');
+      p.w.dispatchEvent(new p.w.HashChangeEvent('hashchange'));
+    } else {
+      p.main.querySelector('[aria-label="Close account"]').click();
+    }
+    assert.equal(animated, 0, `${mode} close skips exit animation`);
+    assert.equal(p.main.querySelector('dialog'), null);
+  }
+});

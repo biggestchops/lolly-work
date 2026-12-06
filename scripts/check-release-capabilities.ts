@@ -56,12 +56,12 @@ try {
   assert.equal(html, consoleAssetPlan().html, 'served HTML must match the generated console entry');
   const unchanged = await fetch(base + '/admin/', { headers: { 'if-none-match': pageTag! } });
   assert.equal(unchanged.status, 304, 'a repeat load of the console page must revalidate to 304');
-  const stylesheet = /<link\b[^>]*\bhref="(\/admin\/styles\.css\?v=[a-f0-9]{64})"/.exec(html);
+  const stylesheet = /<link\b[^>]*\bhref="(\/admin\/dist\/styles\.css\?v=[a-f0-9]{64})"/.exec(html);
   assert.ok(stylesheet, 'shipped HTML must select the current stylesheet');
   const css = await fetch(base + stylesheet[1]);
   assert.equal(css.status, 200);
   assert.equal(css.headers.get('cache-control'), CONSOLE_ENTRY, 'the revision-named stylesheet must be immutable');
-  assert.equal(await css.text(), await readFile(join(CONSOLE_DIR, 'styles.css'), 'utf8'));
+  assert.equal(await css.text(), await readFile(join(CONSOLE_DIR, 'dist', 'styles.css'), 'utf8'));
   const stable = await fetch(base + '/admin/theme.css');
   assert.equal(stable.status, 200);
   assert.equal(stable.headers.get('cache-control'), CONSOLE_FILE, 'a console file without a revision must revalidate');
@@ -111,10 +111,11 @@ try {
       const entry = await loadConsoleModuleGraph({ html, base, context: dom.getInternalVMContext(), read: async url => {
         const response = await fetch(url);
         assert.equal(response.status, 200, `HTML-selected module must be shipped: ${new URL(url).pathname}`);
-        const entry = new URL(url).search !== '';
-        assert.equal(response.headers.get('cache-control'), entry ? CONSOLE_ENTRY : CONSOLE_FILE,
-          entry ? 'the revision-named entry module must be immutable' : 'imported admin modules must revalidate');
-        if (!entry) assert.match(response.headers.get('etag') ?? '', STRONG_TAG, 'imported admin modules must carry a strong validator');
+        const parsedUrl = new URL(url);
+        const immutable = parsedUrl.search !== '' || /^\/admin\/dist\/[^/]+-[A-Z0-9]{8}\.js$/i.test(parsedUrl.pathname);
+        assert.equal(response.headers.get('cache-control'), immutable ? CONSOLE_ENTRY : CONSOLE_FILE,
+          immutable ? 'the revision-named entry or hashed chunk must be immutable' : 'imported admin modules must revalidate');
+        if (!immutable) assert.match(response.headers.get('etag') ?? '', STRONG_TAG, 'imported admin modules must carry a strong validator');
         const source = await response.text();
         assert.equal(source, await readFile(join(CONSOLE_DIR, decodeURIComponent(new URL(url).pathname.slice('/admin/'.length))), 'utf8'), 'served module bytes must match the console source');
         return source;

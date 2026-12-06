@@ -37,7 +37,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { join, normalize } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { carriesCredential, sendError, setDeliveryClass } from './router.ts';
-import { safeFile, sendBytes, sendFile } from './file-delivery.ts';
+import { preferredEncoding, safeFile, sendBytes, sendFile } from './file-delivery.ts';
 import { CONSOLE_ASSET_HEADERS, consoleDocumentHeaders } from './console-headers.ts';
 import { consoleSnapshot } from '../lib/console-revision.ts';
 
@@ -56,6 +56,8 @@ export function consoleEntries(html: string): { revision: string; files: string[
   return { revision, files: [...new Set(refs.map(ref => decodeURIComponent(ref[1]!)))] };
 }
 
+const DIST_CHUNK_RE = /^dist\/[^/]+-[A-Z0-9]{8}\.js$/i;
+
 /** What one read of the console tree proved. `revision` is null unless the
  *  tree hashes to the revision index.html names. */
 interface Verified {
@@ -66,6 +68,10 @@ interface Verified {
   revision: string | null;
   /** SHA-256 of each entry's bytes as they were hashed into `revision`. */
   digests: ReadonlyMap<string, string>;
+  /** SHA-256 of each content-hashed lazy chunk in `dist/`. */
+  chunkDigests: ReadonlyMap<string, string>;
+  /** Cached precompressed sibling bytes for verified immutable entries and chunks. */
+  siblings: ReadonlyMap<string, Buffer>;
 }
 
 export interface ConsoleDelivery {
@@ -86,15 +92,25 @@ export function createConsoleDelivery(dir: string, contentType: (path: string) =
     if (!entries) entries = consoleEntries(await readFile(join(dir, 'index.html'), 'utf8').catch(() => ''))?.files ?? [];
     const stamps = (await Promise.all(entries.map(stamp))).join('|');
     if (verified?.page === page && verified.stamps === stamps) return verified;
-    let revision: string | null = null, digests = new Map<string, string>();
+    let revision: string | null = null;
+    let digests = new Map<string, string>();
+    let chunkDigests = new Map<string, string>();
+    const siblings = new Map<string, Buffer>();
     try {
       const snapshot = consoleSnapshot(dir), named = consoleEntries(snapshot.source);
       if (named && snapshot.source === snapshot.html && named.revision === snapshot.revision && named.files.join('|') === entries.join('|')) {
         revision = snapshot.revision;
         digests = new Map(named.files.map(file => [file, sha256(snapshot.bytes.get(file)!)]));
+        chunkDigests = new Map(snapshot.files.filter(file => DIST_CHUNK_RE.test(file)).map(file => [file, sha256(snapshot.bytes.get(file)!)]));
+        for (const file of [...digests.keys(), ...chunkDigests.keys()]) {
+          for (const ext of ['br', 'gz'] as const) {
+            const pre = snapshot.bytes.get(`${file}.${ext}`);
+            if (pre) siblings.set(`${file}.${ext}`, pre);
+          }
+        }
       }
     } catch { /* A tree console:build would refuse has no immutable entries. */ }
-    verified = { page, stamps, entries, revision, digests };
+    verified = { page, stamps, entries, revision, digests, chunkDigests, siblings };
     return verified;
   };
 
@@ -112,16 +128,24 @@ export function createConsoleDelivery(dir: string, contentType: (path: string) =
         return;
       }
       const version = url.searchParams.get('v');
-      const proof = version ? await verify() : undefined;
-      const digest = proof?.revision && proof.revision === version ? proof.digests.get(clean) : undefined;
-      if (digest) {
+      const isDistChunk = !version && DIST_CHUNK_RE.test(clean);
+      const proof = version || isDistChunk ? await verify() : undefined;
+      const digest = version
+        ? (proof?.revision && proof.revision === version ? proof.digests.get(clean) : undefined)
+        : (proof?.revision && isDistChunk ? proof.chunkDigests.get(clean) : undefined);
+      if (digest && proof) {
         // Serve the bytes just read only if they are the bytes the revision covers.
         const file = await safeFile(dir, clean);
         const bytes = file ? await readFile(file.path).catch(() => null) : null;
         if (file && bytes && sha256(bytes) === digest) {
           setDeliveryClass(res, 'public-immutable');
           const headers = carriesCredential(req) ? { ...CONSOLE_ASSET_HEADERS, 'cache-control': CONSOLE_PRIVATE_IMMUTABLE } : CONSOLE_ASSET_HEADERS;
-          sendBytes(req, res, bytes, { contentType: type, headers, sha256: digest, modified: file.modified });
+          const encoding = !req.headers.range ? preferredEncoding(req.headers['accept-encoding']) : null;
+          const pre = encoding ? proof.siblings.get(`${clean}.${encoding === 'br' ? 'br' : 'gz'}`) : undefined;
+          sendBytes(req, res, bytes, {
+            contentType: type, headers, sha256: digest, modified: file.modified,
+            ...(pre && encoding && pre.length < bytes.length ? { encoded: { bytes: pre, encoding } } : {}),
+          });
           return;
         }
       }

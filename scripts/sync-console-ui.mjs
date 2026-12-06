@@ -20,27 +20,40 @@ const slice = (text, start, end) => {
 const colors = {
   foreground: '--ink', 'muted-foreground': '--muted', background: '--plane',
   card: '--surface', popover: '--surface', muted: '--grid', primary: '--accent',
-  'primary-foreground': '--on-accent', border: '--baseline', input: '--baseline',
-  ring: '--accent', destructive: '--critical', accent: '--grid',
+  'primary-text': '--accent-text', 'primary-foreground': '--on-accent',
+  border: '--baseline', input: '--baseline', ring: '--accent',
+  destructive: '--critical', 'destructive-text': '--critical', accent: '--grid',
 };
 const adapt = text => text.replace(/hsl\(var\(--([\w-]+)\)(?:\s*\/\s*([.\d]+))?\)/g, (all, name, alpha) => {
   if (!colors[name]) throw new Error(`Unmapped web-shell color: ${name}`);
-  return alpha ? `color-mix(in srgb, var(${colors[name]}) ${Number(alpha) * 100}%, transparent)` : `var(${colors[name]})`;
+  return alpha ? `color-mix(in srgb, var(${colors[name]}) ${Number((Number(alpha) * 100).toFixed(2))}%, transparent)` : `var(${colors[name]})`;
 });
 const tokens = read('tokens.css'), fields = read('parts/fields.css'), buttons = read('parts/buttons.css');
 const foundation = slice(tokens, '/* @generated-chrome-tokens start */', '/* @generated-chrome-tokens end */')
   .replace(/  --font-(?:brand|mono):[^\n]*\n/g, '');
 const semantics = slice(tokens, '/* @generated-ui-semantics start */', '/* @generated-ui-semantics end */');
-const fieldParts = slice(fields, ':root {', '/* ─── Numeric field') + slice(fields, '/* ─── Checkbox + radio', '/* ─── Range');
+const fieldParts = (slice(fields, ':root {', '/* ─── Numeric field') + slice(fields, '/* ─── Checkbox + radio', '/* ─── Range'))
+  .replace(
+    /(\.field-input,\n\.field-select \{[\s\S]*?)border-radius: var\(--ui-radius-panel\);/,
+    '$1border-radius: var(--ui-radius-control);',
+  );
 const buttonParts = slice(buttons, '.btn,', '/* Primary -').replace('.btn,', '.btn,\n:where(button),');
 const hash = createHash('sha256').update(tokens + fields + buttons).digest('hex');
+const osDarkTick = `
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --field-tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230d131a' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E");
+  }
+}
+`;
 const output = `/* SPDX-License-Identifier: MPL-2.0
  * Generated from the Lolly web shell. Do not edit component recipes here.
  * Source CSS SHA-256: ${hash}
  * Update: node scripts/sync-console-ui.mjs --source <lolly checkout>
  */\n:root { --space: 8px; --a11y-fs: 1; --font-brand: var(--font-sans, var(--font-sys)); --font-mono: var(--font-mono-sys); }\n`
   + adapt(foundation + semantics + fieldParts + buttonParts)
-  + '\n.btn--primary { background: var(--ui-color-action-primary); color: var(--ui-color-action-on-primary); }\n';
+  + osDarkTick
+  + '.btn--primary { background: var(--ui-color-action-primary); color: var(--ui-color-action-on-primary); }\n';
 const target = new URL('../console/shell-controls.css', import.meta.url);
 if (process.argv.includes('--check')) {
   if (readFileSync(target, 'utf8') !== output) throw new Error('Console primitives differ from the selected web shell; regenerate them.');

@@ -232,8 +232,12 @@ export async function verifyGeneratedRelease(root: string, expected: CatalogInpu
   return count;
 }
 
-/** Coding siblings are excluded only after their complete decoded identity is proved. */
-function verifyToolCodings(root: string): void {
+/**
+ * Coding siblings are excluded only after their complete decoded identity is proved.
+ * A tool may author a compressed file with no plain form (Street Map's road clips):
+ * that file is signed under its own name and is not a sibling of anything.
+ */
+function verifyToolCodings(root: string, authored: ReadonlySet<string>): void {
   let entries = 0;
   const walk = (directory: string, depth: number): void => {
     assert.ok(depth <= 32);
@@ -243,6 +247,8 @@ function verifyToolCodings(root: string): void {
       if (entry.isDirectory()) { walk(path, depth + 1); continue; }
       assert.ok(entry.isFile());
       if (!/\.(gz|br)$/.test(entry.name)) continue;
+      // A tool directory also appears under its hash alias, <id>@<16 hex>.
+      if (authored.has(relative(join(root, 'tools'), path).split(sep).join('/').replace(/^([a-z0-9-]+)@[0-9a-f]{16}\//, '$1/'))) continue;
       const identity = boundedFile(root, path.slice(0, -3), true), encoded = boundedFile(root, path);
       const decode = entry.name.endsWith('.gz') ? gunzipSync : brotliDecompressSync;
       const result = decode(encoded, { info: true, maxOutputLength: Math.max(1, identity.length + 1) }) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
@@ -259,9 +265,10 @@ async function derivedToolFiles(root: string, dist: string, expected: CatalogInp
     catalogToolFiles(root: string): Record<string, string>;
     materializeCatalogDelivery(root: string): Promise<unknown>;
   };
-  verifyToolCodings(dist);
+  const authored = new Set(Object.keys(expected.files));
+  verifyToolCodings(dist, authored);
   const actual = materializer.catalogToolFiles(join(dist, 'tools'));
-  for (const path of Object.keys(actual)) if (/\.(gz|br)$/.test(path)) delete actual[path];
+  for (const path of Object.keys(actual)) if (/\.(gz|br)$/.test(path) && !authored.has(path)) delete actual[path];
   assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected.files).sort(), 'The final release must retain the complete authored tool file set');
   const resolver = await import(pathToFileURL(join(root, 'packages/node-shell/src/content-roots.ts')).href) as ContentResolver;
   const roots = resolver.contentRoots({ root, profile: 'lolly-start' });

@@ -2,6 +2,7 @@
 /** Design's layout adapter. Authored rows stay flat; solver output is disposable. */
 import { atan2, cos, hypot, sin } from './geom/portable-math.ts';
 import { designHierarchyAncestors, designHierarchyDescendants, designHierarchyIndex } from './design-hierarchy.ts';
+import { solveLockup, type LockupArrangement, type LockupBox, type LockupKind, type LockupMember } from './lockup.ts';
 
 type Row = Record<string, unknown>;
 
@@ -16,6 +17,7 @@ const MAX_LAYOUT_TRACKS_PER_AXIS = 1024; // Tracks and one-based grid cell indic
 const MAX_LAYOUT_GRID_CELLS = 65536; // Grid cells and auto-placement candidates per container.
 const MAX_LAYOUT_GRID_WORK = 262144; // Occupancy and candidate visits per request.
 const MAX_LAYOUT_PASSES = 16; // Nested reflow passes per evaluation.
+const LAYOUT_SETTLE_TOLERANCE = 0.001; // Pixels. Two repeating states this close are one layout.
 const MAX_LAYOUT_REFLOW_WORK = 320000; // Aggregate member and descendant visits per evaluation.
 const MAX_LAYOUT_SOLVER_CACHE_ENTRIES = 8; // Request results per container.
 const MAX_LAYOUT_SOLVER_CACHE_BYTES = 16 * 1024 * 1024; // Aggregate UTF-16 key bytes.
@@ -71,7 +73,7 @@ export interface LayoutGrid {
 }
 export type LayoutSolver = (request: LayoutRequest) => LayoutSolverOutput;
 export const hasDesignLayout = (rows: readonly Row[]): boolean =>
-  Array.isArray(rows) && rows.some((r) => r && (r.layout === 'flex' || r.layout === 'grid'));
+  Array.isArray(rows) && rows.some((r) => r && (r.layout === 'flex' || r.layout === 'grid' || r.layout === 'lockup'));
 const on = (v: unknown): boolean => v === true || v === 'true' || v === 1 || v === '1';
 const number = (v: unknown, fallback = 0): number => (v === '' || v == null ? fallback : Number(v));
 const mode = (r: Row, axis: 'W' | 'H'): string => String(r[`layout${axis}`] || 'fixed');
@@ -187,11 +189,14 @@ export function validateDesignLayout(
       }
       o = parentOf(byId.get(o) || {});
     }
-    if (r.layout && !['none', 'flex', 'grid'].includes(String(r.layout)))
+    if (r.layout && !['none', 'flex', 'grid', 'lockup'].includes(String(r.layout)))
       add(r, 'layout.mode', 'Unknown layout mode.');
     if (r.layoutOwner || hasDesignLayout([r]) || r.kind === 'group' || hasDesignLayout([byId.get(parentOf(r)) || {}])) {
       for (const [key, choices] of Object.entries({
         layoutDirection: ['row', 'row-reverse', 'column', 'column-reverse'],
+        layoutLockupKind: ['co-brand', 'endorse', 'expanded', 'versus', 'strip'],
+        layoutLockupDirection: ['auto', 'row', 'stack'],
+        layoutLockupRole: ['mark', 'divider'],
         layoutAlign: ['start', 'center', 'end', 'stretch'],
         layoutAlignContent: [
           'start',
@@ -225,8 +230,21 @@ export function validateDesignLayout(
         'layoutPadRight',
         'layoutPadBottom',
         'layoutPadLeft',
+        'layoutLockupGap',
+        'layoutLockupGapY',
+        'layoutLockupClearSpace',
+        'layoutLockupMinPx',
+        'layoutLockupMinMm',
       ])
         if (number(r[k]) < 0) add(r, 'layout.negative', `${k} must be nonnegative.`);
+      for (const k of [
+        'layoutLockupHeight',
+        'layoutLockupProportion',
+        'layoutLockupDividerThickness',
+        'layoutLockupDividerLength',
+      ])
+        if (r[k] !== '' && r[k] != null && number(r[k]) <= 0)
+          add(r, 'layout.positive', `${k} must be positive.`);
       for (const k of [
         'x',
         'y',
@@ -255,6 +273,15 @@ export function validateDesignLayout(
         'layoutX',
         'layoutY',
         'layoutAngle',
+        'layoutLockupGap',
+        'layoutLockupGapY',
+        'layoutLockupHeight',
+        'layoutLockupClearSpace',
+        'layoutLockupProportion',
+        'layoutLockupMinPx',
+        'layoutLockupMinMm',
+        'layoutLockupDividerThickness',
+        'layoutLockupDividerLength',
       ]) {
         if (
           r[k] !== '' &&
@@ -323,13 +350,38 @@ function corners(r: Row): number[] {
     i % 2 ? cy + arr[i - 1]! * s + arr[i]! * c : cx + arr[i]! * c - arr[i + 1]! * s
   );
 }
-function fromCorners(r: Row, b: number[]): Row {
+/** Raised when the settled layout leaves a member less than no room. */
+class LayoutNoRoom extends Error {
+  readonly layer: string;
+  constructor(layer: string) {
+    super(`Layer "${layer}" has no room: its container is smaller than its padding and other members.`);
+    this.layer = layer;
+  }
+}
+/**
+ * The solver's corners as a stored rectangle. A fill member of a container that is
+ * too small gets a negative extent, which read as a rectangle is a half turn or a
+ * mirror image. Such an axis collapses to one pixel (the solver refuses a container
+ * its own arithmetic rounds below a hundredth), keeps the layer's own
+ * rotation and is reported through `collapsed`: a later pass that gives the container
+ * its real size lays the member out again, and one that never does is refused.
+ */
+function fromCorners(r: Row, b: number[], collapsed?: Set<string>): Row {
+  const original = number(r.rot);
+  const turn = (original * Math.PI) / 180, ux = cos(turn), uy = sin(turn);
+  const alongW = (b[2]! - b[0]!) * ux + (b[3]! - b[1]!) * uy,
+    alongH = (b[6]! - b[0]!) * -uy + (b[7]! - b[1]!) * ux;
+  if (collapsed && (alongW < 0 || alongH < 0)) {
+    const w = alongW < 0 ? 1 : hypot(b[2]! - b[0]!, b[3]! - b[1]!),
+      h = alongH < 0 ? 1 : hypot(b[6]! - b[0]!, b[7]! - b[1]!);
+    collapsed.add(id(r));
+    return { ...r, x: (b[0]! + b[4]!) / 2 - w / 2, y: (b[1]! + b[5]!) / 2 - h / 2, w, h, rot: original };
+  }
   const w = hypot(b[2]! - b[0]!, b[3]! - b[1]!),
     h = hypot(b[6]! - b[0]!, b[7]! - b[1]!);
   const x = (b[0]! + b[4]!) / 2 - w / 2,
     y = (b[1]! + b[5]!) / 2 - h / 2;
   const rot = (atan2(b[3]! - b[1]!, b[2]! - b[0]!) * 180) / Math.PI;
-  const original = number(r.rot);
   const dot = (b[2]! - b[0]!) * (b[6]! - b[0]!) + (b[3]! - b[1]!) * (b[7]! - b[1]!);
   if (Math.abs(dot) > Math.max(0.01, w * h * 0.0001))
     throw new Error('This layout produced a skewed rectangle that Design cannot represent.');
@@ -341,6 +393,38 @@ function fromCorners(r: Row, b: number[]): Row {
     h,
     rot: Math.abs(rot - original) < 0.0001 ? original : Math.abs(rot) < 0.0001 ? 0 : rot,
   };
+}
+/**
+ * The solver leaves a member alone when the resize it worked out is within a
+ * thousandth of the member's size, so a fill member stored a hair off its space
+ * kept the stored size: up to a pixel in every thousand. When a fill axis of a
+ * fixed container comes back untouched, the request is solved once more with that
+ * extent a hundredth smaller, which no thousandth can hide. An answer that agrees
+ * within a hundredth of a pixel keeps the first answer, bit for bit.
+ */
+function settleFillMembers(req: LayoutRequest, answer: LayoutSolverOutput, solve: LayoutSolver): LayoutSolverOutput {
+  if (answer.bounds.length !== req.items.length + 1) return answer;
+  let nudged = false;
+  const items = req.items.map((item, n) => {
+    if (item.hidden || item.absolute) return item;
+    const was = item.bounds, now = answer.bounds[n + 1]!;
+    if (now.length !== 8) return item;
+    const b = [...was];
+    // Width runs from the first corner to the second, height from the first to the last.
+    for (const [axis, far] of [[0, 2], [1, 6]] as const) {
+      if (item.sizing[axis] !== 'fill' || req.sizing[axis] !== 'fixed') continue;
+      const extent = (c: number[]) => hypot(c[far]! - c[0]!, c[far + 1]! - c[1]!);
+      if (extent(was) < 1 || Math.abs(extent(now) - extent(was)) > extent(was) * 1e-6) continue;
+      const dx = (was[far]! - was[0]!) * 0.01, dy = (was[far + 1]! - was[1]!) * 0.01;
+      for (const corner of axis === 0 ? [2, 4] : [4, 6]) { b[corner] = b[corner]! - dx; b[corner + 1] = b[corner + 1]! - dy; }
+      nudged = true;
+    }
+    return { ...item, bounds: b };
+  });
+  if (!nudged) return answer;
+  const second = solve({ ...req, items });
+  if (second.bounds.length !== answer.bounds.length || second.bounds.some(b => b.length !== 8 || b.some(n => !Number.isFinite(n)))) return answer;
+  return second.bounds.some((b, n) => b.some((value, k) => Math.abs(value - answer.bounds[n]![k]!) > 0.01)) ? second : answer;
 }
 function checkedGroupGeometry(row: Row): Row {
   if (['x', 'y', 'w', 'h', 'rot'].some(field => !Number.isFinite(number(row[field])) || Math.abs(number(row[field])) > MAX_LAYOUT_SCALAR))
@@ -577,11 +661,128 @@ function copyGrids(grids: LayoutGrid[]): LayoutGrid[] {
   }));
 }
 
+const CSS_MM_PER_PX = 25.4 / 96;
+
+function lockupProportion(row: Row): number {
+  if (row.layoutLockupProportion !== '' && row.layoutLockupProportion != null)
+    return number(row.layoutLockupProportion, 1);
+  if (row.kind === 'image' && row.image && typeof row.image === 'object') {
+    const img = row.image as Row;
+    const iw = Number(img.width), ih = Number(img.height);
+    if (Number.isFinite(iw) && Number.isFinite(ih) && iw > 0 && ih > 0) return iw / ih;
+  }
+  return Math.max(0.01, number(row.w, 100)) / Math.max(0.01, number(row.h, 100));
+}
+
+function lockupMemberOf(row: Row): LockupMember {
+  const minPx = row.layoutLockupMinPx !== '' && row.layoutLockupMinPx != null ? number(row.layoutLockupMinPx) : undefined;
+  const minMm = row.layoutLockupMinMm !== '' && row.layoutLockupMinMm != null ? number(row.layoutLockupMinMm) : undefined;
+  return {
+    id: id(row),
+    proportion: lockupProportion(row),
+    relativeHeight: row.layoutLockupHeight !== '' && row.layoutLockupHeight != null ? number(row.layoutLockupHeight, 1) : 1,
+    clearSpace: row.layoutLockupClearSpace !== '' && row.layoutLockupClearSpace != null ? number(row.layoutLockupClearSpace, 0) : 0,
+    ...(minPx !== undefined || minMm !== undefined ? { minSize: { ...(minPx !== undefined ? { px: minPx } : {}), ...(minMm !== undefined ? { mm: minMm } : {}) } } : {}),
+  };
+}
+
+function placeLocalBox(container: Row, local: LockupBox): { x: number; y: number; w: number; h: number; rot: number } {
+  const rot = number(container.rot);
+  if (Math.abs(rot) < 1e-6) {
+    return { x: number(container.x) + local.x, y: number(container.y) + local.y, w: Math.max(0.01, local.width), h: Math.max(0.01, local.height), rot };
+  }
+  const b = corners(container), a = (rot * Math.PI) / 180, c = cos(a), s = sin(a);
+  const lcx = local.x + local.width / 2, lcy = local.y + local.height / 2;
+  const gcx = b[0]! + lcx * c - lcy * s, gcy = b[1]! + lcx * s + lcy * c;
+  return { x: gcx - local.width / 2, y: gcy - local.height / 2, w: Math.max(0.01, local.width), h: Math.max(0.01, local.height), rot };
+}
+
+function applyLockupChild(
+  index: number,
+  placed: { x: number; y: number; w: number; h: number; rot: number },
+  boxes: Row[],
+  children: ReadonlyMap<string, number[]>,
+  visit: () => void,
+): void {
+  const old = boxes[index]!;
+  const answerChild: Row = { ...old, x: placed.x, y: placed.y, w: placed.w, h: placed.h, rot: placed.rot };
+  const nextChild = old.kind === 'group' ? settleGroupGeometry(old, answerChild) : answerChild;
+  boxes[index] = nextChild;
+  if (old.kind === 'group') carryGroupGeometry(old, nextChild, boxes, children, visit);
+  if ((old.kind === 'frame' || hasDesignLayout([old])) && (nextChild.x !== old.x || nextChild.y !== old.y)) {
+    const dx = number(nextChild.x) - number(old.x), dy = number(nextChild.y) - number(old.y);
+    const pending = [...(children.get(id(old)) || [])];
+    for (let q = 0; q < pending.length; q++) {
+      visit();
+      const child = pending[q]!, r = boxes[child]!;
+      boxes[child] = { ...r, x: number(r.x) + dx, y: number(r.y) + dy };
+      pending.push(...(children.get(id(r)) || []));
+    }
+  }
+}
+
+function evaluateLockupContainer(
+  container: Row,
+  memberIndices: number[],
+  boxes: Row[],
+  children: ReadonlyMap<string, number[]>,
+  visit: () => void,
+  findings: LayoutFinding[],
+): void {
+  const active = memberIndices.filter((n) => inFlow(boxes[n]!));
+  const markIndices = active.filter((n) => boxes[n]!.layoutLockupRole !== 'divider');
+  const dividerIndices = active.filter((n) => boxes[n]!.layoutLockupRole === 'divider');
+  if (!markIndices.length) return;
+  const members = markIndices.map((n) => lockupMemberOf(boxes[n]!));
+  const hasDivider = dividerIndices.length > 0 || (container.layoutLockupDividerThickness !== '' && container.layoutLockupDividerThickness != null);
+  const arrangement: LockupArrangement = {
+    kind: String(container.layoutLockupKind || 'co-brand') as LockupKind,
+    direction: String(container.layoutLockupDirection || 'auto') as 'auto' | 'row' | 'stack',
+    gap: container.layoutLockupGap !== '' && container.layoutLockupGap != null ? number(container.layoutLockupGap, 0.5) : 0.5,
+    ...(container.layoutLockupGapY !== '' && container.layoutLockupGapY != null ? { gapY: number(container.layoutLockupGapY) } : {}),
+    ...(hasDivider ? {
+      divider: {
+        thickness: number(container.layoutLockupDividerThickness, 0.04),
+        length: number(container.layoutLockupDividerLength, 1),
+      },
+    } : {}),
+  };
+  const pad = sides(container, 'layoutPad');
+  const cw = Math.max(0.01, number(container.w, 100)), ch = Math.max(0.01, number(container.h, 100));
+  const box: LockupBox = { x: pad[3]!, y: pad[0]!, width: Math.max(0, cw - pad[1]! - pad[3]!), height: Math.max(0, ch - pad[0]! - pad[2]!) };
+  const measure = { pixelsPerUnit: 1, millimetresPerUnit: CSS_MM_PER_PX };
+  let solved = solveLockup(members, arrangement, box, measure);
+  if (!solved.ok) {
+    for (const f of solved.failures) {
+      findings.push({
+        id: f.id,
+        code: 'lockup.minimum',
+        message: `Mark "${f.id}" is ${Math.round(f.drawnHeight * 10) / 10}px tall, below its minimum of ${Math.round(f.minimumHeight * 10) / 10}px.`,
+      });
+    }
+    solved = solveLockup(members.map(({ minSize: _min, ...rest }) => rest), arrangement, box, measure);
+  }
+  if (!solved.ok) return;
+  for (const [i, placement] of solved.marks.entries()) {
+    const idx = markIndices[placement.index ?? i];
+    if (idx === undefined) continue;
+    applyLockupChild(idx, placeLocalBox(container, placement), boxes, children, visit);
+  }
+  for (const [i, idx] of dividerIndices.entries()) {
+    const placement = solved.dividers[i];
+    if (placement) {
+      applyLockupChild(idx, placeLocalBox(container, placement), boxes, children, visit);
+    } else {
+      boxes[idx] = { ...boxes[idx]!, hidden: true };
+    }
+  }
+}
+
 /** Cache complete solver requests by container. Content-only edits outside layouts do no solver work. */
 export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: LayoutMeasure) {
   const memo = new Map<string, Map<string, LayoutSolverOutput>>();
   let memoBytes = 0;
-  const projections = new Map<string, { geometry: Map<string, Row>; grids: LayoutGrid[] }>();
+  const projections = new Map<string, { geometry: Map<string, Row>; grids: LayoutGrid[]; findings: LayoutFinding[] }>();
   return async (
     source: readonly Row[],
     tracks: readonly Row[] = [],
@@ -683,7 +884,7 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
     if (cached)
       return {
         boxes: source.map((r) => ({ ...r, ...cached.geometry.get(id(r)) })),
-        findings: [],
+        findings: cached.findings.map((f) => ({ ...f })),
         passes: 0,
         solved: 0,
         grids: copyGrids(cached.grids),
@@ -701,8 +902,16 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
         memo.delete(k);
       }
     try {
+      // Geometry two passes back, to recognise two states that repeat.
+      let earlier: string[] | undefined;
+      // Members the solver left less than no room in the pass just run.
+      const collapsed = new Set<string>();
+      const lockupFindings: LayoutFinding[] = [];
       for (; passes < MAX_LAYOUT_PASSES; passes++) {
+        collapsed.clear();
+        lockupFindings.length = 0;
         const before = boxes.map((r) => [r.x, r.y, r.w, r.h, r.rot].join(','));
+        const beforeValues = boxes.map((r) => [r.x, r.y, r.w, r.h, r.rot]);
         for (const group of intrinsicGroups) {
           const n = byId.get(id(group))!;
           boxes[n] = measureGroupBounds(boxes[n]!, boxes, children, visit);
@@ -795,6 +1004,11 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
               ...(mode(r, 'H') === 'hug' ? { h: Math.max(0.01, measured.height) } : {}),
             };
           }
+          if (container.layout === 'lockup') {
+            evaluateLockupContainer(container, members, boxes, children, visit, lockupFindings);
+            solved++;
+            continue;
+          }
           const req = designLayoutRequest(
             container,
             members.map((n) => boxes[n]!),
@@ -808,7 +1022,7 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
           }
           let answer = entries.get(key);
           if (!answer) {
-            answer = solve(req);
+            answer = settleFillMembers(req, solve(req), solve);
             solved++;
             if (entries.size >= MAX_LAYOUT_SOLVER_CACHE_ENTRIES) {
               const first = entries.keys().next().value!;
@@ -849,11 +1063,11 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
             result.some((b) => b.length !== 8 || b.some((n) => !Number.isFinite(n)))
           )
             throw new Error('Layout solver returned invalid bounds.');
-          const next = fromCorners(container, result[0]!);
+          const next = fromCorners(container, result[0]!, collapsed);
           boxes[index] = next;
           for (const [i, n] of members.entries()) {
             const old = boxes[n]!;
-            const answerChild = fromCorners(old, result[i + 1]!);
+            const answerChild = fromCorners(old, result[i + 1]!, collapsed);
             const nextChild = old.kind === 'group' ? settleGroupGeometry(old, answerChild) : answerChild;
             boxes[n] = nextChild;
             if (old.kind === 'group') carryGroupGeometry(old, nextChild, boxes, children, visit);
@@ -877,11 +1091,32 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
           }
         }
         if (boxes.every((r, n) => before[n] === [r.x, r.y, r.w, r.h, r.rot].join(','))) break;
+        // A container solved from inside and again as a member can trade the last bits of a
+        // number on every pass. Two states that repeat exactly and sit within the tolerance
+        // are one layout. A wider swing, such as a line that wraps and unwraps, is still refused.
+        if (
+          earlier &&
+          boxes.every((r, n) => earlier![n] === [r.x, r.y, r.w, r.h, r.rot].join(',')) &&
+          boxes.every((r, n) =>
+            [r.x, r.y, r.w, r.h, r.rot].every((value, k) => {
+              const was = beforeValues[n]![k];
+              return (
+                value === was ||
+                (typeof value === 'number' &&
+                  typeof was === 'number' &&
+                  Math.abs(value - was) < LAYOUT_SETTLE_TOLERANCE)
+              );
+            })
+          )
+        )
+          break;
+        earlier = before;
       }
       if (passes === 16)
         throw new Error(
           'Layout did not settle within 16 passes. Check content and fill sizing dependencies.'
         );
+      for (const layer of collapsed) throw new LayoutNoRoom(layer);
       // Existing renderers receive artboard membership as a derived projection.
       for (const r of boxes)
         if (r.layoutOwner || boxes[byId.get(String(r.group))!]?.kind === 'group') {
@@ -912,13 +1147,15 @@ export function createDesignLayoutEvaluator(solve: LayoutSolver, measure?: Layou
             });
         if (projections.size >= MAX_LAYOUT_PROJECTIONS)
           projections.delete(projections.keys().next().value!);
-        projections.set(geometryKey, { geometry, grids: gridResults });
+        projections.set(geometryKey, { geometry, grids: gridResults, findings: lockupFindings.map((f) => ({ ...f })) });
       }
-      return { boxes, findings: [], passes: passes + 1, solved, grids: copyGrids(gridResults) };
+      return { boxes, findings: lockupFindings, passes: passes + 1, solved, grids: copyGrids(gridResults) };
     } catch (e) {
       return {
         boxes: source as Row[],
-        findings: [{ id: '', code: 'layout.evaluation', message: (e as Error).message }],
+        findings: [e instanceof LayoutNoRoom
+          ? { id: e.layer, code: 'layout.no-room', message: e.message }
+          : { id: '', code: 'layout.evaluation', message: (e as Error).message }],
         passes,
         solved,
         grids: [],
@@ -955,8 +1192,10 @@ export function designLayoutSourceEdit(
       old.kind === 'group' ||
       old.layout === 'flex' ||
       old.layout === 'grid' ||
+      old.layout === 'lockup' ||
       src.get(owner(old))?.layout === 'flex' ||
-      src.get(owner(old))?.layout === 'grid')
+      src.get(owner(old))?.layout === 'grid' ||
+      src.get(owner(old))?.layout === 'lockup')
     ) {
       const requested = old.kind === 'group' ? options.groupSizeAxes?.get(id(r)) : undefined;
       if (r.w !== shown.w && (!requested || requested.has('W'))) next.layoutW = 'fixed';

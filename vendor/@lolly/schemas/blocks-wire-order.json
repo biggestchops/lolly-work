@@ -203,7 +203,14 @@
       "strokeTop",
       "strokeRight",
       "strokeBottom",
-      "strokeLeft"
+      "strokeLeft",
+      "textGrad",
+      "textStroke",
+      "textStrokeW",
+      "textStrokeAlign",
+      "tileW",
+      "tileAxis",
+      "line"
     ],
     "diagram-builder:nodes": [
       "shape",
@@ -363,6 +370,11 @@
       "arrow",
       "side",
       "color"
+    ],
+    "wayfinding-signage:hours": [
+      "day",
+      "time",
+      "note"
     ],
     "3d:cameraKeyframes": [
       "time",
@@ -597,6 +609,11 @@
       "id",
       "name",
       "order"
+    ],
+    "wayfinding-signage:cofunders": [
+      "name",
+      "share",
+      "logo"
     ]
   }
 }

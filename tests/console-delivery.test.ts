@@ -308,10 +308,10 @@ test('the real console names the revision scripts/console-assets.ts computes, an
   const html = await read(real.port, '/admin', { 'accept-encoding': 'br' });
   assert.equal(html.headers['cache-control'], PAGE);
   const entries = consoleEntries(decoded(html).toString());
-  assert.deepEqual(entries, { revision: consoleAssetPlan().revision, files: ['styles.css', 'app.js'] });
-  const source = await readFile(join(CONSOLE_DIR, 'app.js'));
+  assert.deepEqual(entries, { revision: consoleAssetPlan().revision, files: ['dist/styles.css', 'dist/app.js'] });
+  const source = await readFile(join(CONSOLE_DIR, 'dist/app.js'));
   for (const [headers, expected] of [[{}, IMMUTABLE], [{ cookie: owner }, CONSOLE_PRIVATE_IMMUTABLE]] as const) {
-    const entry = await read(real.port, `/admin/app.js?v=${entries!.revision}`, { 'accept-encoding': 'gzip, deflate, br, zstd', ...headers });
+    const entry = await read(real.port, `/admin/dist/app.js?v=${entries!.revision}`, { 'accept-encoding': 'gzip, deflate, br, zstd', ...headers });
     assert.equal(entry.status, 200);
     assert.equal(entry.headers['cache-control'], expected);
     assert.equal(entry.headers['content-encoding'], 'br');

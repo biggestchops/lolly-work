@@ -10,7 +10,7 @@
  * - With `LW_SHELL_ORIGIN` (a private instance that serves the Lolly app on its
  *   own origin), the order is:
  *     1. the OSS project's own serverless functions (`/api/ca/*`, `/api/penpot/*`,
- *        `/api/mcp`, `/api/mcp/*`, `/api/fetch-image`) proxied to the shell origin,
+ *        `/api/mcp`, `/api/mcp/*`, `/api/fetch-image`, `/api/fetch-file`) proxied to the shell origin,
  *        because the shell calls them same-origin and this function has none of them;
  *     2. every top-level prefix the lolly-work router registers, to the function,
  *        with the `request.path` transform that restores the caller's path;
@@ -56,7 +56,7 @@ export const FUNCTION_PREFIX_BASELINE: readonly string[] = [
 /** Paths the OSS deployment serves from its own functions, which the shell
  *  calls on its own origin. lolly-work registers nothing under them (a test
  *  checks that), so they go to the shell origin before the `api` prefix. */
-export const SHELL_FUNCTION_PATHS = '^/(api/(?:ca|penpot|mcp)(?:/.*)?|api/fetch-image)$';
+export const SHELL_FUNCTION_PATHS = '^/(api/(?:ca|penpot|mcp)(?:/.*)?|api/fetch-(?:image|file))$';
 
 /** Function prefixes, other than `api`, `catalog` and `tools`, whose paths a
  *  browser may navigate to: the console, activation, share links, connect,

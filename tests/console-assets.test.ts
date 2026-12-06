@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { buildConsoleAssets, checkConsoleAssets, consoleAssetPlan } from '../scripts/console-assets.ts';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { buildConsoleAssets, checkConsoleAssets, CONSOLE_DIR, consoleAssetPlan } from '../scripts/console-assets.ts';
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'lolly-console-assets-'));
@@ -115,4 +116,55 @@ test('the release module probe refuses an old HTML-selected view and a missing t
   const missing = moduleProbe('missing');
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /Missing shipped module \/admin\/preview-label\.js/);
+});
+
+test('bundled console build emits split minified chunks, precompressed siblings, and passes the release module probe', () => {
+  const dir = fixture();
+  try {
+    writeFileSync(join(dir, 'theme.css'), '@font-face{src:url("/admin/fonts/example.woff2")}');
+    writeFileSync(join(dir, 'lazy.js'), 'export const heavy = "' + 'x'.repeat(1600) + '";\n');
+    writeFileSync(join(dir, 'app.js'), 'import { preview } from "./project-transfer.js";\nexport const load = () => import("./lazy.js");\nexport const label = preview;\n' + '// pad\n'.repeat(120) + 'boot();\n');
+    writeFileSync(join(dir, 'styles.css'), '@import url("./theme.css");\n' + Array.from({ length: 80 }, (_, i) => `.box-${i} { padding: ${i + 1}px; margin: ${i + 2}px; }`).join('\n'));
+    const rev = buildConsoleAssets(dir, { bundle: true });
+    assert.equal(checkConsoleAssets(dir), rev);
+    const html = readFileSync(join(dir, 'index.html'), 'utf8');
+    assert.match(html, new RegExp(`/admin/dist/app\\.js\\?v=${rev}`));
+    assert.match(html, new RegExp(`/admin/dist/styles\\.css\\?v=${rev}`));
+    const distFiles = readdirSync(join(dir, 'dist')).sort();
+    assert.ok(distFiles.includes('app.js') && distFiles.includes('styles.css'));
+    assert.ok(distFiles.some(name => /^lazy-[A-Z0-9]{8}\.js$/i.test(name)), 'dynamic import splits into hashed chunk');
+    assert.ok(existsSync(join(dir, 'dist', 'styles.css.br')) && existsSync(join(dir, 'dist', 'styles.css.gz')));
+    const rawCss = readFileSync(join(dir, 'dist', 'styles.css'));
+    assert.ok(brotliDecompressSync(readFileSync(join(dir, 'dist', 'styles.css.br'))).equals(rawCss));
+    assert.ok(gunzipSync(readFileSync(join(dir, 'dist', 'styles.css.gz'))).equals(rawCss));
+
+    // Source edits invalidate the bundle check.
+    writeFileSync(join(dir, 'project-transfer.js'), 'export const preview = false;');
+    assert.throws(() => checkConsoleAssets(dir), /revision is stale|dist bundle is stale/);
+  } finally { rmSync(dir, { recursive: true }); }
+
+  // Verify the real bundled console/dist/app.js passes loadConsoleModuleGraph.
+  const loader = new URL('../scripts/console-module-check.ts', import.meta.url).href;
+  const code = `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { createRequire } from 'node:module';
+    import { loadConsoleModuleGraph } from ${JSON.stringify(loader)};
+    const { JSDOM } = createRequire(import.meta.url)('jsdom');
+    const dir = ${JSON.stringify(CONSOLE_DIR)};
+    const html = readFileSync(join(dir, 'index.html'), 'utf8');
+    const dom = new JSDOM(html, { url: 'https://console.test/admin/', runScripts: 'outside-only' });
+    try {
+      const entry = await loadConsoleModuleGraph({
+        html, base: 'https://console.test', context: dom.getInternalVMContext(),
+        read: async url => readFileSync(join(dir, decodeURIComponent(new URL(url).pathname.slice('/admin/'.length))), 'utf8'),
+      });
+      assert.equal(typeof entry.namespace.consoleNavigation, 'function');
+      assert.equal(typeof entry.namespace.renderProjectDetail, 'function');
+      assert.equal(typeof entry.namespace.setReleaseSession, 'function');
+    } finally { dom.window.close(); }
+  `;
+  const probe = spawnSync(process.execPath, ['--experimental-vm-modules', '--input-type=module', '--eval', code], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(probe.status, 0, probe.stderr);
 });

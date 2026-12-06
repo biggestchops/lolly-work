@@ -1,22 +1,22 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:934067af-df9d-4a0a-8808-ff0d232b62cd",
+  "serialNumber": "urn:uuid:41ca3979-b9d1-4b15-8f0b-a8a922bd5c2b",
   "version": 1,
   "metadata": {
     "tools": [
       {
         "vendor": "lolly",
         "name": "build-sbom",
-        "version": "1.2.2"
+        "version": "1.2.4"
       }
     ],
     "component": {
       "type": "application",
-      "bom-ref": "pkg:npm/lolly-work@1.2.2",
+      "bom-ref": "pkg:npm/lolly-work@1.2.4",
       "name": "lolly-work",
-      "version": "1.2.2",
-      "purl": "pkg:npm/lolly-work@1.2.2",
+      "version": "1.2.4",
+      "purl": "pkg:npm/lolly-work@1.2.4",
       "licenses": [
         {
           "license": {
@@ -1932,10 +1932,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:npm/dompurify@3.4.17",
+      "bom-ref": "pkg:npm/dompurify@3.5.1",
       "name": "dompurify",
-      "version": "3.4.17",
-      "purl": "pkg:npm/dompurify@3.4.17",
+      "version": "3.5.1",
+      "purl": "pkg:npm/dompurify@3.5.1",
       "scope": "required",
       "licenses": [
         {
@@ -1945,7 +1945,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "07fa52958547439f24a88483ff20e3b89d727f3237e26d60178940a1dd9bc1246188de0ae429771fc01fee1a81d8f9932fdd75b5d12e7679d79f9167851a33d3"
+          "content": "f5f45333440985a483cd1db2e189b9f405b7277c2f348b10ac54260e2942b04c4403f0da92cdade545e1ef9b44dfc3c1eeff12dbfdfe24fd544fcf59a3d62f12"
         }
       ]
     },
@@ -2980,10 +2980,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:npm/terser@5.51.2",
+      "bom-ref": "pkg:npm/terser@5.51.4",
       "name": "terser",
-      "version": "5.51.2",
-      "purl": "pkg:npm/terser@5.51.2",
+      "version": "5.51.4",
+      "purl": "pkg:npm/terser@5.51.4",
       "scope": "required",
       "licenses": [
         {
@@ -2995,7 +2995,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "6d69e348db1c9ae23e189cdee99ba99c73fc1bf71372c245f9b5c279092793648742c81b3499cbaea887f636765b84933d55c7da60ca2915f78b03e173d0a7fd"
+          "content": "54f8b50a40ef0962c6515213a1cb4d046f8d7476d25f038f8c7267437a5d0745e49da95d9c8efac1290014e1b157665d93338fe5dea0a50e5ce7c5ef0e0851bf"
         }
       ]
     },

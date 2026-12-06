@@ -11,14 +11,15 @@ import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** Point the two entry URLs at `revision`, or strip any revision when none is given. */
-export function entryUrls(html: string, revision?: string): string {
+export function entryUrls(html: string, revision?: string, options?: { dist?: boolean }): string {
   let scripts = 0, styles = 0;
   const suffix = revision ? `?v=${revision}` : '';
+  const prefix = options?.dist ? 'dist/' : '';
   const normalized = html
-    .replace(/(<script\b[^>]*\bsrc=")(\/admin\/app(?:-[a-f0-9]{12,64})?\.js(?:\?[^"\s]*)?)(")/g,
-      (_all, before: string, _url: string, after: string) => { scripts++; return `${before}/admin/app.js${suffix}${after}`; })
-    .replace(/(<link\b[^>]*\bhref=")(\/admin\/styles(?:-[a-f0-9]{12,64})?\.css(?:\?[^"\s]*)?)(")/g,
-      (_all, before: string, _url: string, after: string) => { styles++; return `${before}/admin/styles.css${suffix}${after}`; });
+    .replace(/(<script\b[^>]*\bsrc=")(\/admin\/(?:dist\/)?app(?:-[a-f0-9]{12,64})?\.js(?:\?[^"\s]*)?)(")/g,
+      (_all, before: string, _url: string, after: string) => { scripts++; return `${before}/admin/${prefix}app.js${suffix}${after}`; })
+    .replace(/(<link\b[^>]*\bhref=")(\/admin\/(?:dist\/)?styles(?:-[a-f0-9]{12,64})?\.css(?:\?[^"\s]*)?)(")/g,
+      (_all, before: string, _url: string, after: string) => { styles++; return `${before}/admin/${prefix}styles.css${suffix}${after}`; });
   if (scripts !== 1 || styles !== 1) throw new Error('Console HTML must reference exactly one app.js entry and styles.css stylesheet');
   return normalized;
 }
@@ -30,7 +31,7 @@ function assetFiles(dir: string, prefix = ''): string[] {
     if (stat.isSymbolicLink()) throw new Error(`Console asset must be a regular file: ${rel}`);
     if (stat.isDirectory()) return assetFiles(dir, rel);
     if (!stat.isFile()) throw new Error(`Console asset must be a regular file: ${rel}`);
-    if (/-[a-f0-9]{12,64}\.(?:js|css)$/.test(name)) throw new Error(`Remove obsolete copied console asset: ${rel}`);
+    if (!prefix && /-[a-f0-9]{12,64}\.(?:js|css)$/.test(name)) throw new Error(`Remove obsolete copied console asset: ${rel}`);
     return rel === 'index.html' ? [] : [rel];
   });
 }
@@ -65,8 +66,9 @@ export interface ConsoleSnapshot {
 
 export function consoleSnapshot(dir: string): ConsoleSnapshot {
   const source = readFileSync(join(dir, 'index.html'), 'utf8');
-  const html = entryUrls(source);
   const files = assetFiles(dir);
+  const dist = files.includes('dist/app.js') && files.includes('dist/styles.css');
+  const html = entryUrls(source, undefined, { dist });
   const bytes = new Map<string, Buffer>();
   const read = (rel: string): Buffer => { let value = bytes.get(rel); if (!value) bytes.set(rel, value = readFileSync(join(dir, rel))); return value; };
   verifyLocalAssets(html, files, read);
@@ -78,7 +80,7 @@ export function consoleSnapshot(dir: string): ConsoleSnapshot {
     hash.update(`${Buffer.byteLength(name)}:${name}:${content.length}:`).update(content);
   }
   const revision = hash.digest('hex');
-  return { revision, html: entryUrls(html, revision), source, files, bytes };
+  return { revision, html: entryUrls(html, revision, { dist }), source, files, bytes };
 }
 
 export function consoleAssetPlan(dir: string): { revision: string; html: string; files: string[] } {

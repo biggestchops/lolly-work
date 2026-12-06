@@ -9,6 +9,8 @@
 export { loadTool, ToolLoadError, applyManifestI18n } from './loader.ts';
 export type { LoadedTool, ToolManifest, LoadToolOpts, ToolIntegrityOpts } from './loader.ts';
 export { resolveChartTheme, validateChartSpec, inspectChartSpec } from './chart-spec.ts';
+export { pickPlateGround, solveLockup } from './lockup.ts';
+export type { LockupKind, LockupDividerKind, LockupPlateSpec, LockupMember, LockupArrangement, LockupBox, LockupDivider, LockupMeasure, LockupPlacement, LockupPlate, LockupMinimumFailure, LockupResult } from './lockup.ts';
 export { CHART_SPEC_VERSION } from '@lolly-tools/core';
 export type {
   ChartValue, ChartFieldType, ChartFieldRole, ChartFieldFormat, ChartDimension, ChartExportFidelity, ChartMark,
@@ -31,6 +33,8 @@ export { parseProviderRef, isProviderRef } from './asset-provider.ts';
 export { DOCUMENT_API_VERSION, compileDocument, validateDocument, documentSchema, inspectDocument, diffDocuments, measureDocument, optimizeDocument, packageDocument, compile, validate, inspect, diff, measure, optimize, package, render } from './document-api.ts';
 export type { CompiledDocument, DocumentInspection, DocumentDiff, DocumentMeasurement } from './document-api.ts';
 export { createRuntime, HOOK_BUDGET_MS, inRealmHookExecutor } from './runtime.ts';
+export { readToolDefaults } from './tool-defaults.ts';
+export type { ToolDefaultsReading } from './tool-defaults.ts';
 export {
   createHookWorkerCore, createHookBudget, lockDownAmbientCapabilities, workerRpcMethods, introspectHost, gatherHostSeeds,
   STRICT_AMBIENT_GLOBALS, STRICT_NAVIGATOR_PROPERTIES, WORKER_HOOK_NAMES, IN_REALM_ONLY_HOOK_NAMES,
@@ -60,8 +64,13 @@ export {
   PSD_BLEND_TO_CSS, CSS_TO_PSD_BLEND, XCF_MODE_TO_CSS, psdBlendToCss, xcfModeToCss,
 } from './raster-layers.ts';
 export type { CssBlendMode, RasterLayer, LayeredRasterDoc, InflateFn } from './raster-layers.ts';
+export {
+  designNodeFromLayer, psdRunsToMarkup, strokeFields, designPathFromSubpaths,
+  liveDesignNode, mapPsdToDesign, psdGroupPathOf, psdTextPage,
+} from './design-map-psd.ts';
+export type { LiveDesignNode, PsdDesignMapOptions, PsdDesignMapResult, PsdMappedImage } from './design-map-psd.ts';
 export { resolveRender, renderWhenMatches, RENDER_WHEN_KEYS } from './render-when.ts';
-export { buildInputModel, summarizeInputs, CREDENTIAL_READABLE_TYPES, normalizeTableValue, deriveExportFilename, matchesShowIf, tokenRestoreRefsOf, DEFAULT_FILE_MAX_BYTES } from './inputs.ts';
+export { buildInputModel, summarizeInputs, CREDENTIAL_READABLE_TYPES, normalizeTableValue, deriveExportFilename, matchesShowIf, tokenRestoreRefsOf, DEFAULT_FILE_MAX_BYTES, resolveSelectOptionValue } from './inputs.ts';
 export type { TableValue, TableColumnEditor, ShowIf, InputWriteOptions } from './inputs.ts';
 // Input notices (v1.358): a hook result's `inputNotices` key, shown under the input by the shell.
 export { readInputNotices, sameInputNotices } from './inputs.ts';
@@ -146,8 +155,13 @@ export { canvasSizeOf } from './units.ts';
 export {
   frameRect, framingStyle, normalizeFraming, isNeutralFraming, isTilted,
   framingQuad, projectFramingPoint, minZoomForCover, FRAMING_PERSPECTIVE,
+  readAssetFocus, framingWithAssetFocus,
 } from './framing.ts';
-export type { Framing, FramingFit } from './framing.ts';
+export type { AssetFocus, Framing, FramingFit } from './framing.ts';
+export {
+  requiredPixels, renditionShortfallNotice, selectAssetRendition,
+} from './asset-rendition.ts';
+export type { AssetRendition, PlacedImageTarget, RenditionSelection } from './asset-rendition.ts';
 export {
   srgbIccProfile, pqBt2020IccProfile, iccProfileBytes, COLOR_PROFILES,
   rgbToCmyk, cmykCondition, CMYK_CONDITIONS, DEFAULT_CMYK_CONDITION,
@@ -609,8 +623,8 @@ export type { AttributionCompanionV1, SourceDetailV1 } from './rights-attributio
 export { evaluateReuse, rightsReportFromC2pa } from './rights-report.ts';
 // One answer to "may these bytes be passed on?" and the `.lolly` credits text, so a
 // Lolly Work server, a `.lolly` pack and a brand page agree, plus the package credits readback.
-export { OWNER_PUBLISHED, assetLicenceDeclaration, assetRightsNotices, ownerPublished, packCreditsText, readAssetRightsRecord, redistribution } from './asset-rights.ts';
-export type { AssetRightsMeta, OwnerPublishedV1, PackCreditEntry, PackHoldEntry, Redistribution } from './asset-rights.ts';
+export { OWNER_PUBLISHED, assetLicenceDeclaration, assetRightsNotices, assetUse, ownerPublished, packCreditsText, readAssetRightsRecord, recordedPermission, redistribution } from './asset-rights.ts';
+export type { AssetRightsMeta, AssetUse, OwnerPublishedV1, PackCreditEntry, PackHoldEntry, RecordedPermissionV1, Redistribution } from './asset-rights.ts';
 export { checkCompanionReadback } from './rights-companion.ts';
 export {
   verifySeal, parseSealRecord, parseSealRecords, computeSealDigest, assembleSealMessage,
@@ -890,9 +904,10 @@ export type { CvdType, Rgb } from './color-vision.ts';
 export { nearestBrandColor, mapPaletteToBrand, mapFontsToBrand, suggestRebrandTheme } from './brand-map.ts';
 export type { BrandSwatch, BrandFonts } from './brand-map.ts';
 export {
-  coerceTokensDoc, assembleTokenSetFiles, extractPenpotProject, summarizeTokensDoc, scanPenpotUsage,
+  coerceTokensDoc, readStoredTokensDoc, assembleTokenSetFiles, extractPenpotProject, summarizeTokensDoc, scanPenpotUsage,
   scanPenpotAppliedTokens,
 } from './brand-import.ts';
+export { tokenColourImportProblem } from './brand-import.ts';
 export type { TokensExtraction, PenpotUsage, PenpotUsageColor, PenpotUsageGradient, PenpotAppliedToken } from './brand-import.ts';
 // .penpot writer (plans/178): binfile-v3 entries from a Lolly document + the brand tokens.
 export {
@@ -988,6 +1003,10 @@ export type {
 
 // Per-minor contract changelog: engine/CHANGELOG.md (one entry per ENGINE_VERSION
 // minor, moved out of this barrel so prose edits stop conflicting with exports).
+export { createTextReport, textModeFor, textReportLines, textReportMissingFiles, textReportStandInLines, textReportWithStandIns } from './export-text-report.ts';
+export type { TextReportBuilder, TextModeResolution, ExportTextFace, StandInFromLolly } from './export-text-report.ts';
+export { planPdfStructure, buildDesignPdfStructure, pdfMarkedContentOpen, pdfMarkedContentClose } from './pdf-structure.ts';
+export type { PdfStructureTag, PdfStructureItem, PdfStructurePage, PdfStructureV1, PdfMarkedItem, PdfPageMarkPlan, PdfStructurePlan } from './pdf-structure.ts';
 export { ENGINE_VERSION } from './version.ts';
 export { base64ToBytes } from './bytes.ts';
 export { createTruePeakLimiter, activitySpans } from './audio-dynamics.ts';
@@ -1058,7 +1077,8 @@ export { compileDesignTool } from './design-tool/compiler.ts';
 export type { CompiledDesignTool } from './design-tool/compiler.ts';
 export { compileSessionTool } from './design-tool/session-compiler.ts';
 export type { SessionToolSource } from './design-tool/session-compiler.ts';
-export { designExportSize, assertDesignValues } from './design-tool/policy.ts';
+export { designExportSize, assertDesignValues, assertDesignTheme } from './design-tool/policy.ts';
+export { designDraftFromDocument, prepareDesignTemplateValues } from './design-tool/draft.ts';
 export { buildStudioScene, studioFinish, STUDIO_FINISHES, studioTime, studioAnimated, studioLightMotion, studioWantsClip, studioClipSeconds, studioClipSampleTimes, STUDIO_CLIP_INDEX_MAX, STUDIO_CLIP_BOUND_STEPS } from './studio3d.ts';
 export { studioActiveIndex, studioActiveValues, studioCameraEdit, studioFocusEdit, studioCollectionRows, studioCollectionSize, studioSubjectIds, studioSubjectEdit, studioSheetSize, STUDIO_COLLECTION_LIMIT, STUDIO_SHEET_PIXELS } from './studio3d-collection.ts';
 export { studioCameraPose, studioRestPose, studioCameraTravels, studioCameraKeyFromView, studioAddCameraKey, studioCameraFromKey, STUDIO_CAMERA_KEY_LIMIT } from './studio3d-camera-path.ts';
@@ -1069,15 +1089,32 @@ export type { StudioLookValues, StudioRef } from './studio3d-look.ts';
 export { studioObjectPose, STUDIO_MOTION_KINDS, STUDIO_ONE_SHOT_KINDS, STUDIO_POSE_REST, STUDIO_POSE_MAX_LIFT } from './studio3d-motion.ts';
 export type { StudioPoseV1 } from './studio3d-motion.ts';
 
+export { readCommunication, savedCommunication, communicationsReading, communicationsOf, communicationIssues, communicationById, communicationNotMade } from './communications.ts';
+export type { CommunicationsReading, CommunicationProblem, CommunicationIssue, CommunicationRefusal } from './communications.ts';
+export { companionParameters, elementLimitParameters, ELEMENT_LIMIT_KINDS } from './communication-rules.ts';
+export type { CompanionParameters, ElementLimitKind, ElementLimitParameters } from './communication-rules.ts';
+export type { CommunicationV1 } from '@lolly-tools/core/brand-system-v1';
+export { brandSystemReading } from './brand-system.ts';
+export type { BrandSystemReading, BrandSystemProblem } from './brand-system.ts';
 export { brandContext, contextTokens } from './brand-context.ts';
-export { checkBrandDesign, applyBrandFix } from './brand-check.ts';
-export type { BrandCheckCatalogOpts, BrandCheckGuestOpts, BrandFinding, BrandFix } from './brand-check.ts';
+export { checkBrandDesign, applyBrandFix, brandCheckFontFamilies } from './brand-check.ts';
+export type { BrandCheckCatalogOpts, BrandCheckFontOpts, BrandCheckGuestOpts, BrandFinding, BrandFix } from './brand-check.ts';
 // Partner kits (Lolly Work plan 82 M8): a partner company's logos, colours and placement
 // rules as a guest in the lead brand's work. One reader for the app, the CLI and the server.
-export { checkPartnerKit, readPartnerKit, partnerKitLogoIds, partnerKitColoursFromTokens, partnerKitColoursFromInks } from './partner-kit.ts';
+export { checkPartnerKit, readPartnerKit, partnerKitLogoIds, partnerKitColoursFromTokens, partnerKitFromBrandPage, partnerKitColoursFromInks, standingGuestsFromTokens, guestValueFromKit } from './partner-kit.ts';
 export type { PartnerKitReadResult } from './partner-kit.ts';
 export { checkGuestMarks, guestRecolourFrom, guestUnmeasuredText } from './partner-kit-check.ts';
 export type { GuestMarkMeasure, GuestMarkReport, GuestMarkUnmeasured, GuestMarkUnmeasuredCode } from './partner-kit-check.ts';
+// 1.393 (plan 381): a design system's own mark rules, measured as a partner kit's are.
+export { checkMarkSet, ownUnmeasuredText } from './partner-kit-check.ts';
+export type { MarkSet } from './partner-kit-check.ts';
+export { readMarkRules, ownLogoSlots, MAX_MARK_IDENTITIES, DEFAULT_MARK_IDENTITY } from './mark-rules.ts';
+export type { MarkRulesV1, MarkRuleProblem, MarkRulesReading, OwnLogoSlot } from './mark-rules.ts';
+export { checkOwnMarks } from './own-marks.ts';
+export type { OwnMarkReport } from './own-marks.ts';
+// 1.397 (plan 384, plan 379 M7): the interface room, derived or stated, and its contrast check.
+export { ROOM_THEMES, ROOM_DERIVE_STEPS, ROOM_BANDS, LOLLY_ROOM_INKS, HC_BRAND_ROOM_INKS, ROOM_TEXT_RATIO, ROOM_EDGE_RATIO, ROOM_HC_TEXT_LC, ROOM_HC_PAGE_LC, DERIVED_PAGE_MAX_CHROMA, DERIVED_PAGE_BAND_REACH, deriveRoom, derivedPage, walkInk, checkRoom, readInterfaceRoom, roomRowSentence, roomFindings, interfaceRoomOf } from './interface-room.ts';
+export type { RoomTheme, RoomSurface, RoomSlot, Room, RoomPair, RoomRowOutcome, RoomRow, RoomReading, RoomCheckOptions, RoomSources, DocumentRoomReport, LcMeasure as RoomLcMeasure } from './interface-room.ts';
 // The design brief and the Design house rules (plan 291 W3): the context plus the pack's
 // pairings, type, logos, icons, media, master and machine-checkable rules.
 export { designBrief, brandCheckCatalog } from './design-brief.ts';
@@ -1097,8 +1134,8 @@ export type { DesignHouseRuleKind, DesignHouseRuleOpts, DesignHouseRuleResult, H
 export { creationFeedback, creationFeedbackDelta, designVisibleText, designWritingScore, CREATION_FEEDBACK_FORMAT, CREATION_FEEDBACK_VERSION, CREATION_FEEDBACK_TEXT_LIMIT } from './creation-feedback.ts';
 export type { CreationFeedbackDeltaV1, CreationFeedbackHouseRules, CreationFeedbackOpts, CreationFeedbackPhrase, CreationFeedbackReportV1, CreationFeedbackSignal, CreationFeedbackWriting, DesignTextSegment, DesignVisibleText, DesignVisibleTextOpts } from './creation-feedback.ts';
 // One finding shape for every Design checker, and fidelity to a source inventory (plan 291 W1).
-export { checkFindingFromDesign, checkFindingFromMounted, checkFindingFromBrand, checkFindingFromHouseRule, checkFindingsFromHouseRules, checkFindingFromUnknownHouseRule, checkFindingsFromForensic, checkFindingFromWritingScore, WRITING_SCORE_CODE, verifyDesignDocument, designLayerLookup, mountedFindingMessage, brandFindingMessage, forensicFindingMessage } from './design-check.ts';
-export type { DesignLayerPlace, MountedDesignFindingInput, HouseRuleFindingInput, ForensicMapOptions, DesignVerifyOptions, DesignVerifyResult } from './design-check.ts';
+export { checkFindingFromDesign, checkFindingFromMounted, checkFindingFromBrand, checkFindingFromHouseRule, checkFindingsFromHouseRules, checkFindingFromUnknownHouseRule, checkFindingsFromForensic, checkFindingFromWritingScore, WRITING_SCORE_CODE, verifyDesignDocument, checkImageRenditionFindings, designLayerLookup, mountedFindingMessage, brandFindingMessage, forensicFindingMessage } from './design-check.ts';
+export type { DesignLayerPlace, MountedDesignFindingInput, HouseRuleFindingInput, ForensicMapOptions, DesignVerifyOptions, DesignVerifyResult, PlacedImageCheckInput } from './design-check.ts';
 export { checkFidelity, normaliseFidelityText, FIDELITY_IGNORED_CLASSES, FIDELITY_IGNORED_ROLES, FIDELITY_EDIT_SIMILARITY } from './check-fidelity.ts';
 export { parseFidelityEdits, FIDELITY_MAX_SOURCE_STRINGS, FIDELITY_MAX_RESULT_LINES, FIDELITY_MAX_EDITS } from './check-fidelity.ts';
 export type { CheckFidelityOptions, CheckFidelityResult } from './check-fidelity.ts';
@@ -1234,7 +1271,7 @@ export type { CoverageRoleV1 } from './rebrand-archetype.ts';
 // the picture grid a slot of several kept pictures is laid out with.
 export { openPendingIds, openPendingCounts } from './rebrand-review.ts';
 export { pictureGrid, MAX_GRID_PICTURES, GRID_GUTTER_SHARE } from './deck-compile.ts';
-export { designTextOf, designTextFromPlain, parseDesignText, parseDesignLine, plainOfDesignText, hasDesignMarkup, escapeMarkup, hugMarkers } from './design-text.ts';
+export { designTextOf, designTextFromPlain, parseDesignText, parseDesignLine, parseDesignRunScale, formatDesignRuns, formatDesignLine, formatDesignText, plainOfDesignText, hasDesignMarkup, escapeMarkup, hugMarkers } from './design-text.ts';
 export type { DesignTextOptsV1, DesignTextResultV1, DesignTextRunV1, DesignTextLineV1 } from './design-text.ts';
 export { archetypeIdFor, framePosition, FRAMES_PER_ROW, PICTURE_BOX_MIN_SHARE } from './deck-compile.ts';
 export { PPTX_FORMATTING_READER_SINCE, PPTX_READER_SINCE } from './pptx-read.ts';
@@ -1351,6 +1388,9 @@ export type { LabelledBlockV1, ExtractScoreV1 } from './read-extract-quality.ts'
 // surface under the layer asks for, through one resolver the runtime, check, compose and
 // the masters' logo sets share (the brand's logo-surface order over the master's tags).
 export { applySurfaceRuleToLogoSet, brandRulesOfTokenDocument, buildSurfaceVariantTable, iconThemeSurfaces, isSurfaceAutoId, logoSetInBrandOrder, pickSurfaceVariant, planSurfaceVariants, surfaceAutoId, surfaceColourResolver, surfaceUnderDesignLayer, themeSurfaceColours, SURFACE_COVER_SHARE } from './surface-variant.ts';
+// 1.396 (plan 381): a colourway's mark and face.
+export { designModeOf, documentLogoIds, groundUnderDesignLayer, logoRuleInMode, logoSurfaceLists } from './surface-variant.ts';
+export { CANVAS_FONT_SLOTS, canvasFontStack, canvasFontVars, colourwayFontSlots, declaredFontFamilies } from './canvas-fonts.ts';
 export type { DesignCanvasFields, DesignSurfaceV1, SurfaceLogoMemberV1, SurfacePickV1, SurfaceVariantTableInputV1, SurfaceVariantTableV1 } from './surface-variant.ts';
 export { AUTO_ASSET_THEME } from './icon-theme.ts';
 export { readCameraRawPreset } from './camera-raw-preset.ts';
@@ -1379,3 +1419,49 @@ export type { DesignPage, DesignHierarchyRow, DesignHierarchyFinding, DesignHier
 
 export { createEnrollmentCsr, enrollmentProofMessage, verifyEnrollmentRequest, validateEnrollmentChain, validateEnrollmentCrl, parseEnrollmentTrustBundle, validateManagedCredential, revocationProofMessage } from './enrollment.ts';
 export type { EnrollmentPolicy, EnrollmentTrustBundle, EnrollmentProviderPolicy, VerifiedCrl } from './enrollment.ts';
+
+export { fontFacesFromAssets, fontRedistribution, selectFontFaces, fontStandIn, fontStandIns, fontStandInNotice } from './font-assets.ts';
+export type { AssetFontFace, RefusedFontAsset, FontStandIn } from './font-assets.ts';
+export { designVariants, newDesignToolDraft, makeDesignInput, addArtboardChoice } from './design-tool/draft.ts';
+
+export { DESIGN_MAX_GRADIENT_STOPS } from '@lolly-tools/core/design-v1';
+
+export { sizeSetsReading, sizeSetsReadingOf, sizeParams, sizeDescription, designFramePages, sizeFrame, SizeRefusal } from './size-sets.ts';
+export { hasDesignResponsive, readDesignResponsive, stageDesignDocument } from './design-stage.ts';
+export { hasDesignFlow, designFlowItemsFromTable, designFlowSlots } from './design-flow.ts';
+export { designFieldLongestValues, designSweepSizes } from './design-limits.ts';
+export { designProofSheet } from './design-proof.ts';
+export type { DesignProofEntryV1, DesignProofFindingV1 } from './design-proof.ts';
+export type { DesignStageOptions, DesignStageResult, DesignStageFinding } from './design-stage.ts';
+export type { SizeSetsReading, SizeSetProblem, SizeRefusalKind } from './size-sets.ts';
+
+export { artboardLengthPx, designHasTimeline, designSizeTargets, resizeDesignArtboards, designPageExportSize, designPaperSizeFindings, designExportSizeNote } from './design-page-size.ts';
+export type { DesignSizeRequest } from './design-page-size.ts';
+
+export { proposeColourRoles, colourRoleSpecs, proposeFontsFromTokens, proposeTokenMode, proposeScales } from './brand-propose.ts';
+export type { BrandUsageFonts, ColourRoleReading, ColourRoleProposalRow, ColourRoleProposal, ColourRoleChoice, ScaleProposal } from './brand-propose.ts';
+export { proposeTokenMapping, applyTokenMapping, readTokenMapping } from './token-mapping.ts';
+export type { TokenMappingProposal, TokenMappingResult } from './token-mapping.ts';
+// 1.390 (plan 381): declared scales and a colour's second values.
+export { readScales, nearestScaleStep, declareScales, declaresScales, SCALE_GROUP, MAX_SCALE_STEPS } from './token-scales.ts';
+export type { ScalesReading, ScaleIssue, NearestScaleStep, ScaleSpec, ScaleEdit } from './token-scales.ts';
+export { readColourAlternates, MAX_COLOUR_ALTERNATES } from './colour-alternates.ts';
+export type { ColourAlternate, ColourSecondValues, ColourValuesIssue } from './colour-alternates.ts';
+// 1.397 (plan 381): declared type styles, inline run scale/shift and price runs.
+export { readTypeStyles, priceRuns, MAX_TYPE_STYLES, TYPE_STYLE_KEY, RUN_SCALE_MIN, RUN_SCALE_MAX } from './type-styles.ts';
+export type { TypeStyleProblem, DeclaredTypeStyleV1, TypeStylesReading } from './type-styles.ts';
+export { BRAND_MEMBERS_MAX, BRAND_MEMBER_MARKS_MAX, BRAND_MEMBER_LINE_MAX, BRAND_MEMBER_STATES, brandMembersReading, brandMembersOf, findBrandMember, readMember, savedMember, memberEffectiveState, memberHeadingLabel, memberIssues, memberEffectiveSelection, memberMarkForGround, memberFieldValue, resolveMemberPlaceholders, hasMemberPlaceholders, allMemberMarkIds, checkMemberRules } from './brand-members.ts';
+export type { BrandMemberProblem, BrandMembersReading, BrandMemberIssue, MemberSelectionMismatch, MemberEffectiveSelection, MemberHouseFinding } from './brand-members.ts';
+export type { BrandMemberV1, BrandMemberStateV1 } from '@lolly-tools/core/brand-system-v1';
+export type { BrandRelationV1, BrandRelationRoleV1, BrandRelationPlaceV1, BrandRelationMarkV1, BrandRelationTermsV1 } from './brand-relations.ts';
+export { BRAND_RELATIONS_MAX, BRAND_RELATION_MARKS_MAX, BRAND_RELATION_LINE_MAX, BRAND_RELATION_GROUNDS_MAX, BRAND_RELATION_COMMUNICATIONS_MAX, BRAND_RELATION_ROLES, BRAND_RELATION_PLACES, BRAND_RELATION_SURFACE_GROUNDS, RELATION_GROUND_TOLERANCE, normaliseRelationGround, readRelation, savedRelation, brandRelationsReading, brandRelationsOf, findBrandRelation, groundMatchesAllowed, relationMarkForGround, allRelationMarkIds, relationFieldValue, resolveRelationPlaceholders, checkRelationMarkGrounds, relationFromPartnerKit, applyDesignRelation } from './brand-relations.ts';
+export type { BrandRelationProblem, BrandRelationsReading, RelationHouseFinding } from './brand-relations.ts';
+export { AUTO_ASSET_MEMBER, parseMemberAssetId, isMemberAutoId, memberAutoId } from './asset-modifiers.ts';
+export type { ParsedMemberAssetId } from './asset-modifiers.ts';
+export { TOOL_TABLE_RULE_KIND, toolTableParameters, tokenRulesOf } from './brand-rules.ts';
+export type { ToolTableRuleParams } from './brand-rules.ts';
+export type { TokenRulesFilter } from '@lolly-tools/core/host-v1';
+export { MAX_BRAND_TIERS, PRESENCE_TABLE_NAME, brandTiersReading, brandTiersOf, presenceTiersFromRules, effectivePresenceTiers } from './brand-tiers.ts';
+export type { BrandTierMinSizeV1, BrandTierV1, BrandTierProblem, BrandTiersReading } from './brand-tiers.ts';
+export { MAX_DRAFT_RULES, MAX_QUOTE_CHARS, MAX_ORIGIN_TEXT_CHARS, normaliseQuoteText, parseLocatorPage, checkRuleQuote, prepareRuleDrafts, mergeDraftRulesIntoDoc } from './rule-drafts.ts';
+export type { DraftAliasChange, DraftQuoteStatus, DraftQuoteCheck, DraftRuleProblem, ExtractedPageText, PrepareRuleDraftsOptions, PrepareRuleDraftsResult } from './rule-drafts.ts';

@@ -13,7 +13,6 @@ import { brandSourcesCard, catalogTokensAsset } from './brand-admin.js';
 import { brandRulesCard } from './brand-rules.js';
 import { brandEditLine, brandEditsCard } from './brand-edits.js';
 import { projectTransferCard } from './project-transfer.js';
-import { createToolPolicyEditor } from './tool-policy-editor.js';
 import { setupView, tokensView } from './setup.js';
 import { createChainEditor } from './chains.js';
 import { createProviderSetup } from './provider-setup.js';
@@ -26,6 +25,7 @@ import { buildThemeMaps, themeFromTokens, resolveCssColor } from './brand-theme.
 import { dayBound, localDateValue, zoneName } from './lifecycle-dates.js';
 import { renderDocPathChoices } from './docs-path-chooser.js';
 import { releaseCard, shouldShowBanner, updateNotice } from './update-notice.js';
+import { renderFirstExperienceView } from './first-experience.js';
 
 const $app = document.getElementById('app');
 const $tip = document.getElementById('tip');
@@ -146,9 +146,28 @@ const fmt = (n) => n >= 10_000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` 
 // so switching tasks never drops typed filters or selection.
 function sectionTabs(name, sections, initial = sections[0]?.id, onSelect = () => {}) {
   const tablist = el('div', { class: 'section-tabs', role: 'tablist', 'aria-label': name });
+  const indicator = el('span', { class: 'section-tabs-indicator', 'aria-hidden': 'true' });
   const buttons = new Map(), panels = new Map(), counts = new Map();
-  const select = (id, focus = false) => {
+  let activeId = null, indicatorPlaced = false;
+  const placeIndicator = (animate = false) => {
+    const button = activeId ? buttons.get(activeId) : null;
+    if (!button || !tablist.isConnected || button.offsetWidth === 0) {
+      indicator.style.opacity = '0';
+      return;
+    }
+    const inset = button.offsetWidth > 28 ? 10 : 0;
+    const x = button.offsetLeft + inset;
+    const w = Math.max(1, button.offsetWidth - inset * 2);
+    const y = button.offsetTop + button.offsetHeight + 3;
+    const shouldAnimate = animate && indicatorPlaced && !consoleReducedMotion();
+    indicator.classList.toggle('is-ready', shouldAnimate);
+    indicator.style.transform = `translate3d(${x}px, ${y}px, 0) scaleX(${w})`;
+    indicator.style.opacity = '1';
+    indicatorPlaced = true;
+  };
+  const select = (id, focus = false, animate = true) => {
     if (!buttons.has(id)) return;
+    activeId = id;
     for (const [key, button] of buttons) {
       button.setAttribute('aria-selected', String(key === id));
       button.tabIndex = key === id ? 0 : -1;
@@ -157,6 +176,7 @@ function sectionTabs(name, sections, initial = sections[0]?.id, onSelect = () =>
         for (const table of panels.get(key).querySelectorAll('.tbl-scroll')) table.dispatchEvent(new Event('console-panel-visible'));
       });
     }
+    placeIndicator(animate);
     if (focus) buttons.get(id).focus();
     onSelect(id);
   };
@@ -175,9 +195,19 @@ function sectionTabs(name, sections, initial = sections[0]?.id, onSelect = () =>
     });
     buttons.set(section.id, button); panels.set(section.id, panel); tablist.append(button);
   }
-  select(buttons.has(initial) ? initial : sections[0]?.id);
+  tablist.append(indicator);
+  select(buttons.has(initial) ? initial : sections[0]?.id, false, false);
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => placeIndicator(false));
+  if (typeof ResizeObserver === 'function') new ResizeObserver(() => placeIndicator(false)).observe(tablist);
   return { element: el('div', { class: 'section-workspace' }, tablist, ...panels.values()), select,
-    setCount: (id, value) => { const count = counts.get(id); if (count) { count.textContent = String(value); count.hidden = !value; } } };
+    setCount: (id, value) => {
+      const count = counts.get(id);
+      if (count) {
+        count.textContent = String(value);
+        count.hidden = !value;
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => placeIndicator(false));
+      }
+    } };
 }
 const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 // Seconds → a compact duration ("45s" / "38m" / "6.2h" / "3.1d"); ≤0/NaN → '0m'.
@@ -247,8 +277,10 @@ const PAGE_SIZES = [25, 50, 100, 250];
 
 function dataTable(cols, rows, opts = {}) {
   const norm = cols.map((c) => (typeof c === 'string' ? { label: c } : c));
+  const lazy = typeof opts.renderRow === 'function';
   const original = rows.slice();
-  const origIx = new Map(original.map((tr, i) => [tr, i])); // stable tie-break
+  const origIx = new Map(original.map((row, i) => [row, i])); // stable tie-break
+  const rendered = lazy ? new Map() : null;
   const sortable = opts.sortable !== false;
   const hasFilter = opts.filter ?? original.length >= FILTER_AT;
   const hasPager = opts.paginate ?? original.length >= PAGE_AT;
@@ -262,14 +294,43 @@ function dataTable(cols, rows, opts = {}) {
   let page = 1;
   let pageSize = hasPager ? (opts.pageSize || PAGE_SIZES[0]) : Infinity;
 
+  const labelText = (c) => (typeof c.label === 'string' ? c.label : c.label?.textContent ?? '').trim();
+  const labelCells = (tr) => {
+    for (let i = 0; i < tr.children.length; i++) {
+      const l = labelText(norm[i] ?? {});
+      if (l) tr.children[i].dataset.label = l;
+    }
+    return tr;
+  };
+  const materialize = (row) => {
+    if (!lazy) return row;
+    let tr = rendered.get(row);
+    if (!tr) {
+      tr = labelCells(opts.renderRow(row));
+      rendered.set(row, tr);
+    }
+    return tr;
+  };
+  const rowSearchText = (row) => {
+    if (!lazy) return row.textContent.toLowerCase();
+    if (typeof opts.searchText === 'function') return opts.searchText(row);
+    if (typeof opts.sortValues === 'function') return opts.sortValues(row).join(' ').toLowerCase();
+    return materialize(row).textContent.toLowerCase();
+  };
+  const rowSortVal = (row, i) => {
+    if (!lazy) return cellSortVal(row, i);
+    if (typeof opts.sortValues === 'function') return String(opts.sortValues(row)[i] ?? '').trim();
+    return cellSortVal(materialize(row), i);
+  };
+
   // The rows that survive the search, in display order.
   function currentRows() {
-    let list = q ? original.filter((tr) => tr.textContent.toLowerCase().includes(q)) : original;
+    let list = q ? original.filter((row) => rowSearchText(row).includes(q)) : original;
     if (sDir !== 0) {
       const type = norm[sIdx]?.sort === 'date' ? 'date' : norm[sIdx]?.num ? 'number' : 'auto';
       list = list.slice().sort((ta, tb) => {
-        const a = cellSortVal(ta, sIdx);
-        const b = cellSortVal(tb, sIdx);
+        const a = rowSortVal(ta, sIdx);
+        const b = rowSortVal(tb, sIdx);
         const ea = isBlankCell(a);
         const eb = isBlankCell(b);
         // Blanks are terminal-last in BOTH directions — never multiplied by sDir.
@@ -300,7 +361,7 @@ function dataTable(cols, rows, opts = {}) {
     if (page > pages) page = pages;
     const start = Number.isFinite(pageSize) ? (page - 1) * pageSize : 0;
     const shown = Number.isFinite(pageSize) ? list.slice(start, start + pageSize) : list;
-    tbody.replaceChildren(...shown);
+    tbody.replaceChildren(...shown.map(materialize));
     if (!shown.length) tbody.append(el('tr', { class: 'tbl-empty-row' },
       el('td', { colspan: norm.length }, el('div', { class: 'tbl-empty', role: 'status' },
         el('strong', {}, q ? 'No matching rows' : 'No entries yet'),
@@ -331,12 +392,8 @@ function dataTable(cols, rows, opts = {}) {
   // is the "too wide to side-scroll" heuristic; narrower tables stay tables.
   // Node labels (e.g. People's server-sort buttons) contribute their text. The
   // sort arrow is drawn in CSS, so the label holds the column name alone.
-  const labelText = (c) => (typeof c.label === 'string' ? c.label : c.label?.textContent ?? '').trim();
-  for (const tr of original) {
-    for (let i = 0; i < tr.children.length; i++) {
-      const l = labelText(norm[i] ?? {});
-      if (l) tr.children[i].dataset.label = l;
-    }
+  if (!lazy) {
+    for (const tr of original) labelCells(tr);
   }
   const scroll = el('div', { class: `tbl-scroll${norm.length >= 4 ? ' tbl-cards' : ''}` },
     el('table', {}, el('thead', {}, el('tr', {}, ...heads)), tbody));
@@ -371,7 +428,19 @@ function dataTable(cols, rows, opts = {}) {
       const cellText = (n) => n.textContent.replace(/\s+/g, ' ').trim();
       const esc = (s) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
       const exportCols = norm.map((c, i) => ({ i, label: labelText(c) })).filter(c => c.label && !/^actions?$/i.test(c.label));
-      const lines = [exportCols.map(c => c.label), ...currentRows().map(tr => exportCols.map(c => cellText(tr.children[c.i])))]
+      const rowCells = (row) => {
+        if (lazy && typeof opts.csvValues === 'function') {
+          const vals = opts.csvValues(row);
+          return exportCols.map(c => String(vals[c.i] ?? '').replace(/\s+/g, ' ').trim());
+        }
+        if (lazy && typeof opts.sortValues === 'function') {
+          const vals = opts.sortValues(row);
+          return exportCols.map(c => String(vals[c.i] ?? '').replace(/\s+/g, ' ').trim());
+        }
+        const tr = materialize(row);
+        return exportCols.map(c => cellText(tr.children[c.i]));
+      };
+      const lines = [exportCols.map(c => c.label), ...currentRows().map(rowCells)]
         .map((cells) => cells.map(esc).join(',')).join('\r\n');
       // Leading BOM so Excel opens the UTF-8 file with accents intact.
       const url = URL.createObjectURL(new Blob(['\ufeff' + lines], { type: 'text/csv' }));
@@ -514,16 +583,44 @@ function loadingCard(label) {
       ...Array.from({ length: 4 }, () => el('div', { class: 'sk-row' }))));
 }
 
-function showTip(evt, html) {
-  $tip.innerHTML = html;
-  $tip.hidden = false;
+let _tipFrame = 0, _tipPending = null, _tipHtml = '', _tipW = 0, _tipH = 0;
+function paintTip() {
+  _tipFrame = 0;
+  const next = _tipPending;
+  if (!next || !$tip) return;
+  _tipPending = null;
+  const changed = next.html !== _tipHtml;
+  if (changed) {
+    $tip.innerHTML = next.html;
+    _tipHtml = next.html;
+  }
+  const wasHidden = $tip.hidden;
+  if (wasHidden) $tip.hidden = false;
+  if (changed || wasHidden || !_tipW || !_tipH) {
+    _tipW = $tip.offsetWidth;
+    _tipH = $tip.offsetHeight;
+  }
   const pad = 12;
-  const x = Math.min(evt.clientX + pad, window.innerWidth - $tip.offsetWidth - pad);
-  const y = Math.min(evt.clientY + pad, window.innerHeight - $tip.offsetHeight - pad);
-  $tip.style.left = `${x}px`;
-  $tip.style.top = `${y}px`;
+  const x = Math.max(pad, Math.min(next.clientX + pad, window.innerWidth - _tipW - pad));
+  const y = Math.max(pad, Math.min(next.clientY + pad, window.innerHeight - _tipH - pad));
+  $tip.style.transform = `translate3d(${x}px, ${y}px, 0)`;
 }
-const hideTip = () => { $tip.hidden = true; };
+function showTip(evt, html) {
+  _tipPending = { clientX: evt.clientX, clientY: evt.clientY, html };
+  if (typeof requestAnimationFrame !== 'function') {
+    paintTip();
+    return;
+  }
+  if (!_tipFrame) _tipFrame = requestAnimationFrame(paintTip);
+}
+const hideTip = () => {
+  _tipPending = null;
+  if (_tipFrame && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(_tipFrame);
+    _tipFrame = 0;
+  }
+  if ($tip) $tip.hidden = true;
+};
 
 // ── charts ──────────────────────────────────────────────────────────────────
 const SERIES = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)'];
@@ -725,15 +822,39 @@ function pickLogoFromIndex(index, theme) {
   return fmtEntry.url.startsWith('/') ? fmtEntry.url : `/catalog/${fmtEntry.url}`;
 }
 
+// In-memory cache for the catalog asset index (shared by boot theming, design
+// system tokens, federated source tokens, and the catalog view).
+const ASSET_INDEX_TTL_MS = 60_000;
+let _assetIndexCache = null;
+let _assetIndexAt = 0;
+let _assetIndexInflight = null;
+function invalidateCatalogAssetIndex() {
+  _assetIndexCache = null;
+  _assetIndexAt = 0;
+}
+async function loadCatalogAssetIndex({ fresh = false } = {}) {
+  if (!fresh && _assetIndexCache && Date.now() - _assetIndexAt < ASSET_INDEX_TTL_MS) {
+    return _assetIndexCache;
+  }
+  if (!fresh && _assetIndexInflight) return _assetIndexInflight;
+  const req = fetch('/catalog/assets/index.json', { credentials: 'same-origin' }).then(async (res) => {
+    if (!res.ok) throw Object.assign(new Error(res.statusText || 'Failed to load catalog index'), { status: res.status });
+    const data = await res.json();
+    _assetIndexCache = data;
+    _assetIndexAt = Date.now();
+    return data;
+  }).finally(() => { if (_assetIndexInflight === req) _assetIndexInflight = null; });
+  _assetIndexInflight = req;
+  return req;
+}
+
 // Authenticated console theming: read the mounted pack's tokens from the served
 // (governed) catalog. On a gated instance this needs a session — which the
 // signed-in console has — so the whole console is branded.
-async function applyPackTheme() {
+async function applyPackTheme({ fresh = false } = {}) {
   let index;
   try {
-    const res = await fetch('/catalog/assets/index.json', { credentials: 'same-origin' });
-    if (!res.ok) return; // 401/404/no pack mounted — stay neutral
-    index = await res.json();
+    index = await loadCatalogAssetIndex({ fresh });
   } catch { return; }
   const asset = catalogTokensAsset(index);
   const fmtEntry = asset?.formats?.find((f) => f.format === 'json') ?? asset?.formats?.[0];
@@ -759,9 +880,7 @@ async function applyPackTheme() {
 async function loadBrandTokenMaps() {
   let index;
   try {
-    const res = await fetch('/catalog/assets/index.json', { credentials: 'same-origin' });
-    if (!res.ok) return null;
-    index = await res.json();
+    index = await loadCatalogAssetIndex();
   } catch { return null; }
   const asset = catalogTokensAsset(index);
   const fmtEntry = asset?.formats?.find((f) => f.format === 'json') ?? asset?.formats?.[0];
@@ -788,9 +907,7 @@ async function loadBrandTokenMaps() {
 async function loadSourceTokenSets() {
   let index;
   try {
-    const res = await fetch('/catalog/assets/index.json', { credentials: 'same-origin' });
-    if (!res.ok) return [];
-    index = await res.json();
+    index = await loadCatalogAssetIndex();
   } catch { return []; }
   const assets = (Array.isArray(index?.assets) ? index.assets : []).filter((a) => a?.type === 'tokens' && a?.provider);
   const out = [];
@@ -1160,10 +1277,9 @@ const updateDeps = () => ({ el, api, toast, announce, relTime, copy: copyButton 
 const releaseUpdates = () => (canAction('fleet.view') ? api('/api/v1/admin/updates').catch(() => null) : Promise.resolve(null));
 
 async function viewOverview(main) {
-  const [summary, fleet, links, stats, appr, auditHead, asks, agentUse, updates] = await Promise.all([
+  const [summary, fleet, stats, appr, auditHead, asks, agentUse, updates] = await Promise.all([
     api('/api/v1/telemetry/summary'),
     canView('fleet') ? api('/api/v1/fleet').catch(() => null) : null,
-    canView('links') ? api('/api/v1/links?all=1').catch(() => null) : null,
     api('/api/v1/stats/overview').catch(() => null),
     api('/api/v1/approvals').catch(() => null),
     canView('audit') ? api('/api/v1/audit?limit=1').catch(() => null) : null,
@@ -1174,7 +1290,8 @@ async function viewOverview(main) {
   const d14 = summary.days;
   const events14 = d14.reduce((a, d) => a + d.events, 0);
   const exports14 = d14.reduce((a, d) => a + d.exports, 0);
-  const liveLinks = (links?.links ?? []).filter((l) => l.status === 'live').length;
+  const linkSummary = canView('links') ? (stats?.links ?? null) : null;
+  const liveLinks = linkSummary?.live ?? 0;
   const clients = (fleet?.clients ?? []).reduce((a, c) => a + c.count, 0);
 
   main.append(
@@ -1205,8 +1322,7 @@ async function viewOverview(main) {
   if (asking) {
     needs.push({ level: 'review', icon: 'users', href: '#/users?tab=requests', text: `${fmt(asking)} access request${asking === 1 ? '' : 's'} waiting` });
   }
-  const soon = Date.now() + 7 * 86400e3;
-  const expiring = (links?.links ?? []).filter((l) => l.status === 'live' && l.expiresAt && Date.parse(l.expiresAt) < soon).length;
+  const expiring = linkSummary?.expiring7d ?? 0;
   if (expiring) {
     needs.push({ level: 'warning', icon: 'links', href: '#/links', text: `${fmt(expiring)} live link${expiring === 1 ? '' : 's'} expire${expiring === 1 ? 's' : ''} within 7 days` });
   }
@@ -1227,17 +1343,17 @@ async function viewOverview(main) {
   if (actions.length) main.append(el('section', { class: 'overview-actions', 'aria-label': 'Quick actions' },
     el('h2', {}, 'Quick actions'), el('div', { class: 'quick-actions' }, ...actions.map(([path, label, icon]) =>
       el('a', { class: 'btn', href: `#/${path}` }, navIcon(icon), label)))));
-  if (events14 === 0 && clients === 0 && liveLinks === 0 && fleet && links) {
+  if (events14 === 0 && clients === 0 && liveLinks === 0 && fleet && linkSummary) {
     main.append(el('p', { class: 'card zero-banner' }, 'Activity appears here as people use Lolly. Start by reviewing the design system and inviting your team.'));
   }
-  if ((canView('fleet') && !fleet) || (canView('links') && !links)) {
+  if ((canView('fleet') && !fleet) || (canView('links') && !linkSummary)) {
     main.append(el('p', { class: 'sub', role: 'status' }, 'Some connection or share-link data is unavailable. Refresh the page to try again.'));
   }
   main.append(
     el('div', { class: 'grid tiles overview-figures' },
       tile('Exports (14 days)', fmt(exports14)),
       tile('Active people (14 days)', fmt(summary.totals.activeUsers)),
-      ...(canView('links') ? [tile('Live share links now', links ? fmt(liveLinks) : 'Unavailable')] : []),
+      ...(canView('links') ? [tile('Live share links now', linkSummary ? fmt(liveLinks) : 'Unavailable')] : []),
     ),
     el('details', { class: 'ov-section overview-detail' },
       el('summary', {}, el('h2', { class: 'section-h' }, 'Usage and exports'), el('span', { class: 'muted' }, 'Last 14 days')),
@@ -1449,10 +1565,11 @@ async function viewAgents(main) {
 }
 
 // Settings link to the same routes as search and saved bookmarks.
-const LEGACY_INSTANCE_VIEWS = ['tools', 'catalog', 'providers', 'design', 'brand-pages', 'flags', 'injectables', 'limits'];
+const LEGACY_INSTANCE_VIEWS = ['tools', 'catalog', 'providers', 'design', 'brand-pages', 'first-use', 'flags', 'injectables', 'limits'];
 const SETTINGS_SECTIONS = [
   { title: 'Brand and app', items: [
     ['design', 'Review brand colours, typography and design rules.'],
+    ['first-use', 'Choose featured tools and utilities, theme defaults and the welcome notice.'],
     ['flags', 'Choose which optional features people can use.'],
     ['injectables', 'Publish banners, resources and extra tools to the app.'],
   ] },
@@ -3282,7 +3399,7 @@ function renderCollectionEditor(existing, known, nameOf, host, opener) {
 
 async function viewCatalog(main) {
   const [index, lifecycle, queue] = await Promise.all([
-    api('/catalog/assets/index.json'),
+    loadCatalogAssetIndex(),
     canAction('catalog.expire') ? api('/api/v1/catalog/lifecycle') : Promise.resolve({ rows: [] }),
     submissionQueue(),
   ]);
@@ -3306,7 +3423,7 @@ async function viewCatalog(main) {
   // the route the CLI and the app use. Opens in place above the tables.
   const submitHost = el('div', {});
   const submitAction = canAction('catalog.submit') ? el('button', { class: 'primary page-action', type: 'button', onclick: () => {
-    const panel = createSubmitPanel({ el, field, toast, assets: index.assets ?? [], directPublish: canAction('catalog.submit.direct'), onClose: () => { submitHost.replaceChildren(); submitAction.focus(); }, onSubmitted: (r) => { if (r.state === 'submitted') setTimeout(route, 1500); } });
+    const panel = createSubmitPanel({ el, field, toast, assets: index.assets ?? [], directPublish: canAction('catalog.submit.direct'), onClose: () => { submitHost.replaceChildren(); submitAction.focus(); }, onSubmitted: (r) => { invalidateCatalogAssetIndex(); if (r.state === 'submitted') setTimeout(route, 1500); } });
     submitHost.replaceChildren(panel.element);
     scrollIntoViewMotionSafe(submitHost);
     panel.focus();
@@ -3333,7 +3450,13 @@ async function viewCatalog(main) {
       entries.length
         ? dataTable(
             [{ label: '', w: '52px', sort: false }, { label: 'Asset', w: '200px' }, 'Type', 'Tags', 'State', { label: 'Expires', sort: 'date' }, { label: 'Actions', w: '272px', sort: false }],
-            entries.map((e) => catalogRow(e, onInspect)))
+            entries,
+            {
+              renderRow: (e) => catalogRow(e, onInspect),
+              sortValues: (e) => ['', `${e.asset?.name ?? ''} ${e.id}`.trim(), e.type, (e.tags ?? []).join(' '), e.state, e.validUntil ?? '', ''],
+              csvValues: (e) => ['', e.id, e.type, (e.tags ?? []).join(', '), e.state, e.validUntil ? when(e.validUntil) : '—', ''],
+              searchText: (e) => `${e.asset?.name ?? ''} ${e.id} ${e.type} ${(e.tags ?? []).join(' ')} ${e.provider ?? ''} ${e.state}`.toLowerCase(),
+            })
         : el('p', { class: 'empty' }, 'No catalog assets found. Mount a brand pack to populate this table.')),
     detailHost,
   );
@@ -3381,11 +3504,12 @@ let activeToolPolicyEditor = null;
 let activeAccountInspector = null;
 let renderedRouteHash = '';
 
+let _toolPolicyEditorFactory = null;
 function renderToolPolicyEditor(tool, host) {
-  const open = () => {
+  const mount = (factory) => {
     activeToolPolicyEditor?.dispose();
     const close = () => { activeToolPolicyEditor?.dispose(); activeToolPolicyEditor = null; host.replaceChildren(); };
-    activeToolPolicyEditor = createToolPolicyEditor(tool, { el, field, api, announce, chains: () => api('/api/v1/chains').then((reply) => reply.chains),
+    activeToolPolicyEditor = factory(tool, { el, field, api, announce, chains: () => api('/api/v1/chains').then((reply) => reply.chains),
       onClose: close,
       onSaved: () => { close(); toast(`Policy saved for ${tool.name}`); void route(); },
     });
@@ -3393,6 +3517,16 @@ function renderToolPolicyEditor(tool, host) {
     scrollIntoViewMotionSafe(host);
     const heading = host.querySelector('h2');
     if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
+  };
+  const open = () => {
+    const syncFactory = _toolPolicyEditorFactory || (typeof createToolPolicyEditor === 'function' ? createToolPolicyEditor : null);
+    if (syncFactory) { mount(syncFactory); return; }
+    import('./tool-policy-editor.js').then((mod) => {
+      _toolPolicyEditorFactory = mod.createToolPolicyEditor;
+      mount(_toolPolicyEditorFactory);
+    }).catch((err) => {
+      host.replaceChildren(el('p', { class: 'form-err', role: 'alert' }, err?.message || 'Could not load tool policy editor.'));
+    });
   };
   if (activeToolPolicyEditor) activeToolPolicyEditor.requestDiscard(open);
   else open();
@@ -4376,11 +4510,17 @@ async function viewAudit(main, params) {
     ? ` · ${fmt(chain.unkeyed)} early ${chain.unkeyed === 1 ? 'entry carries' : 'entries carry'} no signature`
     : '';
   const strip = el('div', { class: 'chain', role: 'img', 'aria-label': `audit chain, ${total} events, ${chain.ok ? `intact${retiredNote}${unkeyedNote}` : `broken at ${chain.badSeq}`}` },
-    ...events.map((evt) => el('div', {
-      class: `seg${chain.ok === false && evt.seq >= (chain.badSeq ?? 0) ? ' bad' : ''}`,
-      onmousemove: (e) => showTip(e, `<div class="t-title">#${evt.seq} · ${when(evt.at)}</div><div>${evt.actor}</div><div><b>${evt.action}</b> → ${evt.subject}</div>`),
-      onmouseleave: hideTip,
-    })));
+    ...events.map((evt) => {
+      let tipHtml = '';
+      return el('div', {
+        class: `seg${chain.ok === false && evt.seq >= (chain.badSeq ?? 0) ? ' bad' : ''}`,
+        onmousemove: (e) => {
+          if (!tipHtml) tipHtml = `<div class="t-title">#${evt.seq} · ${when(evt.at)}</div><div>${evt.actor}</div><div><b>${evt.action}</b> → ${evt.subject}</div>`;
+          showTip(e, tipHtml);
+        },
+        onmouseleave: hideTip,
+      });
+    }));
   const hdr = await activityHeader('Every audited event per day, all actions.', [
     { key: 'a', label: 'Events', match: ['*'] },
   ]);
@@ -5342,7 +5482,7 @@ async function viewUsers(main, params) {
   // follows that lifecycle without pulling its router/build into this shell.
   let activeDetail = null;
   async function openDetail(initialU) {
-    activeDetail?.close();
+    activeDetail?.close(false, true);
     const opener = document.activeElement;
     let u = initialU, grants = [], identities = null, password = null;
     let closed = false, activeTab = 'overview', savingGroups = false;
@@ -5360,7 +5500,7 @@ async function viewUsers(main, params) {
         el('p', { class: 'sub flush' }, u.email)), closeButton);
     const isCurrent = () => !closed && activeDetail?.dialog === dialog && detailHost.isConnected;
     const groupsDirty = () => groupDraft.size !== (u.localGroups ?? []).length || (u.localGroups ?? []).some(name => !groupDraft.has(name));
-    const closeDetail = (restoreFocus = true) => {
+    const closeDetail = (restoreFocus = true, immediate = false) => {
       if (closed) return;
       closed = true;
       window.removeEventListener('hashchange', onNavigate);
@@ -5369,9 +5509,30 @@ async function viewUsers(main, params) {
       const notification = dialog.querySelector('#toast');
       if (notification) document.body.append(notification);
       document.documentElement.classList.remove('account-inspector-open');
-      if (dialog.open) dialog.close();
-      dialog.remove();
-      if (restoreFocus && opener?.isConnected) opener.focus();
+      const finish = () => {
+        if (dialog.open) dialog.close();
+        dialog.remove();
+        if (restoreFocus && !activeDetail && opener?.isConnected) opener.focus();
+      };
+      if (immediate || !dialog.open || typeof dialog.animate !== 'function' || consoleReducedMotion()) {
+        finish();
+        return;
+      }
+      const mobile = typeof matchMedia === 'function' && matchMedia('(max-width: 700px)').matches;
+      const outTransform = mobile ? 'translateY(100%)' : 'translateX(100%)';
+      const easing = (typeof getComputedStyle === 'function' && getComputedStyle(dialog).getPropertyValue('--ease-in').trim())
+        || 'cubic-bezier(.64, 0, .78, 0)';
+      dialog.classList.add('is-closing');
+      try {
+        const anim = dialog.animate(
+          [{ transform: 'translate3d(0, 0, 0)' }, { transform: outTransform }],
+          { duration: 140, easing, fill: 'forwards' },
+        );
+        if (anim?.finished && typeof anim.finished.then === 'function') anim.finished.then(finish, finish);
+        else finish();
+      } catch {
+        finish();
+      }
     };
     const requestClose = (afterClose = closeDetail) => {
       if (savingGroups) { announce('Wait for the local groups to finish saving.'); return; }
@@ -5392,7 +5553,7 @@ async function viewUsers(main, params) {
     // mutations are in flight. Their late replies cannot reopen an old account.
     const openedHash = location.hash;
     const onNavigate = () => {
-      if (location.hash !== openedHash && !groupsDirty() && !newGroupDraft.trim() && !savingGroups) closeDetail(false);
+      if (location.hash !== openedHash && !groupsDirty() && !newGroupDraft.trim() && !savingGroups) closeDetail(false, true);
     };
     window.addEventListener('hashchange', onNavigate);
     dialog.addEventListener('cancel', event => { event.preventDefault(); requestClose(); });
@@ -8087,7 +8248,20 @@ async function viewGrants(main) {
     el('div', { class: 'card' },
       el('h2', {}, 'Active grants'),
       sorted.length
-        ? dataTable(['Principal', { label: 'Action', w: '180px' }, { label: 'Resource', w: '220px' }, 'Effect', { label: 'Actions', w: '1%', sort: false }], sorted.map(grantRow), { sortable: true, filter: true })
+        ? dataTable(
+            ['Principal', { label: 'Action', w: '180px' }, { label: 'Resource', w: '220px' }, 'Effect', { label: 'Actions', w: '1%', sort: false }],
+            sorted,
+            {
+              sortable: true,
+              filter: true,
+              renderRow: grantRow,
+              sortValues: (g) => [g.principal, g.action, g.resource, g.effect, ''],
+              searchText: (g) => {
+                const grp = g.principal.replace(/^group:/, '');
+                const label = programmeGroupNames.has(grp) ? groupLabel(grp) : '';
+                return `${g.principal} ${label} ${g.action} ${g.resource} ${g.effect} ${g.neverMatches ?? ''}`.toLowerCase();
+              },
+            })
         : el('p', { class: 'empty' }, 'No grants yet. Everyone has the permissions their role gives them. Add a grant to allow or deny one permission for a group or a person.')),
     composer,
   );
@@ -8228,6 +8402,35 @@ function renderPreview(data) {
       ['Contact', company.contact ? [company.contact.name, company.contact.email, company.contact.phone].filter(Boolean).join(', ') : '—'],
       ['Address', company.address ? company.address.split('\n').join(', ') : '—'], ['Currency', company.currency ?? '—'], ['Tax note', company.taxNote ?? '—'],
     ].map(([k, v]) => el('tr', {}, el('td', {}, k), el('td', {}, v))), { sortable: false }) : null) : null;
+  const fe = orgConfig.firstExperience;
+  const hiddenSet = new Set(preview.hiddenTools ?? []);
+  const describeChoice = (p) => !p || p.mode === 'user'
+    ? 'Let people choose'
+    : `${p.mode === 'locked' ? 'Locked' : 'Default'}: ${p.value}`;
+  const describeFeatured = (p, defaultLabel) => {
+    if (!p || p.mode === 'pack' || p.mode === 'default') return defaultLabel;
+    if (p.mode === 'none') return 'Hidden';
+    const items = p.items ?? [];
+    const visible = items.filter((id) => !hiddenSet.has(id));
+    const withheld = items.filter((id) => hiddenSet.has(id));
+    const main = visible.length ? visible.join(', ') : 'none visible to these groups';
+    return withheld.length ? `Custom: ${main} (${withheld.join(', ')} hidden from these groups)` : `Custom: ${main}`;
+  };
+  const describeWelcome = (w) => {
+    if (!w || w.mode === 'default') return 'Default welcome';
+    if (w.mode === 'none') return 'Hidden';
+    return `Custom: "${w.title}"${w.ctaLabel ? ` (${w.ctaLabel})` : ''}`;
+  };
+  const firstUseCard = fe ? el('div', { class: 'card stack' },
+    el('h2', {}, 'First-use experience'),
+    el('p', { class: 'sub' }, 'How Lolly opens before someone builds their own favourites, after filtering featured items through these groups’ tool visibility.'),
+    dataTable(['Setting', 'Effective for these groups'], [
+      ['Theme', describeChoice(fe.theme)],
+      ['Starting view', describeChoice(fe.defaultView)],
+      ['Featured tools', describeFeatured(fe.featuredTools, 'Curated pack defaults')],
+      ['Featured utilities', describeFeatured(fe.featuredUtilities, 'Default starter utilities')],
+      ['Welcome notice', describeWelcome(fe.welcome)],
+    ].map(([k, v]) => el('tr', {}, el('td', {}, k), el('td', {}, v))), { sortable: false })) : null;
   return el('div', {},
     el('div', { class: 'card stack' },
       el('h2', {}, `As ${heading}`),
@@ -8239,6 +8442,7 @@ function renderPreview(data) {
       preview.templatesOnly?.length ? el('p', {}, el('span', { class: 'status review' }, 'Templates only'), ' ',
         preview.templatesOnly.map((o) => `${o.toolName}, only through its published templates, set by ${o.setBy.join(' and ')}`).join('. ') + '.') : null,
       el('p', { class: 'sub' }, `${orgConfig.inboxUnread} unread inbox message${orgConfig.inboxUnread === 1 ? '' : 's'} would target this group.`)),
+    firstUseCard,
     partnerCard,
     templatesCard,
     assetCard,
@@ -8359,6 +8563,7 @@ async function apiText(path) {
 let docPathToSlug = new Map();
 let docCurrentDir = '';
 let docCurrentSlug = '';
+let docDarkShots = null;
 
 function resolveDocPath(dir, href) {
   const out = [];
@@ -8370,13 +8575,23 @@ function resolveDocPath(dir, href) {
   return out.join('/');
 }
 
-// A markdown link → a DOM node. Cross-doc links ('catalog.md', 'audit.md#anchor')
-// become console routes; http(s) opens in a new tab; anything else, including a
-// .md this deployment does not publish, stays text rather than becoming a dead
-// link.
+function docHeadingSlug(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
+}
+
+// A markdown link to a DOM node. Same-page #anchor links smooth-scroll in place,
+// cross-doc links ('catalog.md', 'audit.md#anchor') become console routes,
+// http(s) opens in a new tab, and unpublished .md links stay plain text.
 function mdLink(label, href) {
   const kids = mdInline(label);
   if (/^https?:\/\//i.test(href)) return el('a', { href, target: '_blank', rel: 'noopener' }, ...kids);
+  if (/^#[a-z0-9][a-z0-9-]*$/i.test(href) && docCurrentSlug) {
+    const anchor = href.slice(1);
+    return el('a', {
+      href: `#/docs?doc=${docCurrentSlug}&anchor=${encodeURIComponent(anchor)}`,
+      'data-doc-jump': anchor,
+    }, ...kids);
+  }
   const rel = /^([^#\s]+\.md)(#.*)?$/.exec(href);
   const slug = rel ? docPathToSlug.get(resolveDocPath(docCurrentDir, rel[1])) : undefined;
   if (slug) return el('a', { href: `#/docs?doc=${slug}${rel[2] ? `&anchor=${encodeURIComponent(rel[2].slice(1))}` : ''}` }, ...kids);
@@ -8404,15 +8619,146 @@ function mdInline(text) {
 const mdRow = (cells, tag) => el('tr', {}, ...cells.map((c) => el(tag, tag === 'th' ? { scope: 'col' } : {}, ...mdInline(c))));
 const mdCells = (line) => line.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim());
 
-// A documentation screenshot → a figure carrying its own Content Credential.
+const SHELL_FENCE_LANGS = new Set(['bash', 'sh', 'shell', 'zsh']);
+
+// Strip comment-only lines and leading "$ " transcript prompts from shell
+// snippets so pasting into zsh never fails with "command not found: #".
+function shellCopyText(source) {
+  const lines = source.split('\n');
+  const hasPrompt = lines.some((l) => /^\s*\$\s+/.test(l));
+  const out = [];
+  for (const line of lines) {
+    if (/^\s*#/.test(line)) continue;
+    if (hasPrompt) {
+      if (/^\s*\$\s+/.test(line)) out.push(line.replace(/^\s*\$\s+/, ''));
+      else if (out.length && /\\\s*$/.test(out[out.length - 1])) out.push(line);
+      continue;
+    }
+    out.push(line);
+  }
+  const cleaned = out.join('\n').trim();
+  return cleaned || source;
+}
+
+// Lightweight, zero-dependency syntax highlighting built strictly as DOM nodes.
+function highlightShellLine(line) {
+  if (/^\s*#/.test(line)) return [el('span', { class: 'sh-com' }, line)];
+  const nodes = [];
+  let rest = line;
+  const prompt = /^(\s*\$\s+)/.exec(rest);
+  if (prompt) {
+    nodes.push(el('span', { class: 'sh-prompt' }, prompt[1]));
+    rest = rest.slice(prompt[1].length);
+  }
+  const re = /(#.*$)|("(?:\\.|[^"\\])*"|'[^']*')|(\$\{[^}\n]+\}|\$[A-Za-z_][A-Za-z0-9_]*)|(<[A-Za-z][\w.:-]*>)|(\s--?[A-Za-z0-9][\w.-]*)|(\\\s*$)/g;
+  let last = 0, m, firstWordDone = false;
+  const pushPlain = (chunk) => {
+    if (!chunk) return;
+    if (!firstWordDone) {
+      const cmd = /^(\s*)([A-Za-z0-9_./-]+)(.*)$/.exec(chunk);
+      if (cmd) {
+        if (cmd[1]) nodes.push(cmd[1]);
+        nodes.push(el('span', { class: 'sh-cmd' }, cmd[2]));
+        if (cmd[3]) nodes.push(cmd[3]);
+        firstWordDone = true;
+        return;
+      }
+    }
+    nodes.push(chunk);
+  };
+  while ((m = re.exec(rest)) !== null) {
+    if (m.index > last) pushPlain(rest.slice(last, m.index));
+    if (m[1]) nodes.push(el('span', { class: 'sh-com' }, m[1]));
+    else if (m[2]) nodes.push(el('span', { class: 'sh-str' }, m[2]));
+    else if (m[3]) nodes.push(el('span', { class: 'sh-var' }, m[3]));
+    else if (m[4]) nodes.push(el('span', { class: 'sh-ph' }, m[4]));
+    else if (m[5]) nodes.push(el('span', { class: 'sh-flag' }, m[5]));
+    else if (m[6]) nodes.push(el('span', { class: 'sh-cont' }, m[6]));
+    firstWordDone = true;
+    last = m.index + m[0].length;
+  }
+  if (last < rest.length) pushPlain(rest.slice(last));
+  return nodes;
+}
+
+function highlightJsonLine(line) {
+  if (/^\s*\/\//.test(line)) return [el('span', { class: 'sh-com' }, line)];
+  const nodes = [];
+  const re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null|-?\d+(?:\.\d+)?)\b|(\/\/.*$)/g;
+  let last = 0, m;
+  while ((m = re.exec(line)) !== null) {
+    if (m.index > last) nodes.push(line.slice(last, m.index));
+    if (m[1]) {
+      nodes.push(el('span', { class: m[2] ? 'sh-key' : 'sh-str' }, m[1]));
+      if (m[2]) nodes.push(m[2]);
+    } else if (m[3]) {
+      nodes.push(el('span', { class: 'sh-var' }, m[3]));
+    } else if (m[4]) {
+      nodes.push(el('span', { class: 'sh-com' }, m[4]));
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < line.length) nodes.push(line.slice(last));
+  return nodes;
+}
+
+function highlightYamlLine(line) {
+  if (/^\s*#/.test(line)) return [el('span', { class: 'sh-com' }, line)];
+  const kv = /^(\s*-?\s*)([A-Za-z0-9_.-]+)(\s*[:=])(.*)$/.exec(line);
+  if (!kv) return [line];
+  const nodes = [];
+  if (kv[1]) nodes.push(kv[1]);
+  nodes.push(el('span', { class: 'sh-key' }, kv[2]), kv[3]);
+  if (kv[4]) nodes.push(kv[4]);
+  return nodes;
+}
+
+function renderCodeNodes(source, lang) {
+  const norm = (lang || '').toLowerCase();
+  const isShell = SHELL_FENCE_LANGS.has(norm);
+  const isJson = norm === 'json' || norm === 'jsonc';
+  const isYaml = norm === 'yaml' || norm === 'yml' || norm === 'ini';
+  if (!isShell && !isJson && !isYaml) return [source];
+  const lines = source.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) out.push('\n');
+    const fn = isShell ? highlightShellLine : isJson ? highlightJsonLine : highlightYamlLine;
+    out.push(...fn(lines[i]));
+  }
+  return out;
+}
+
+function docCodeBlock(source, lang = '') {
+  const norm = (lang || '').toLowerCase();
+  const isShell = SHELL_FENCE_LANGS.has(norm);
+  const copyPayload = isShell ? shellCopyText(source) : source;
+  const copyBtn = el('button', {
+    type: 'button',
+    class: 'doc-code-copy',
+    'data-copy-mode': isShell ? 'shell' : 'exact',
+    'aria-label': isShell ? 'Copy commands' : 'Copy code',
+    onclick: async () => {
+      try {
+        await navigator.clipboard?.writeText(copyPayload);
+        copyBtn.textContent = 'Copied';
+        announce('Copied to clipboard');
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
+      } catch {
+        announce('Copy unavailable');
+      }
+    },
+  }, 'Copy');
+  const head = el('div', { class: 'doc-code-head' },
+    el('span', { class: 'doc-code-lang' }, norm || 'code'),
+    copyBtn);
+  const codeEl = el('code', norm ? { class: `lang-${norm}` } : {}, ...renderCodeNodes(source, norm));
+  return el('div', { class: `doc-code${isShell ? ' doc-code--shell' : ''}` }, head, el('pre', {}, codeEl));
+}
+
+// A documentation screenshot -> a figure carrying its own Content Credential.
 // Each shot under docs/shots/ is an engine-rendered VECTOR SVG signed with a real
-// C2PA credential (scripts/capture-console.ts). The credential line STATES what
-// the file's own manifest says — decoded server-side (GET …/cred), since this
-// air-gap console cannot decode C2PA itself — and never marks its own homework:
-// "Check it yourself" opens #/verify, which fetches these exact bytes and
-// verifies them on the reader's machine. A shot whose credential will not decode
-// gets the image and no line, rather than a line that implies more than the file
-// can back. Built with el() (no innerHTML) like everything else here.
+// C2PA credential (scripts/capture-console.ts).
 const IMPRINT_GLYPH = () => el('svg:svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', width: 13, height: 13 },
   el('path:svg', { d: 'M12 3l7 4v5c0 4-3 6.5-7 8-4-1.5-7-4-7-8V7z', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linejoin': 'round' }),
   el('path:svg', { d: 'M9 12l2 2 4-4', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
@@ -8428,17 +8774,18 @@ let shotCredSeq = 0;
 function shotFigure(alt, src) {
   const light = shotUrlFor(src);
   const darkFile = light.file.replace(/\.svg$/i, '.dark.svg');
+  const hasDark = /\.svg$/i.test(light.file) && (docDarkShots === null || docDarkShots.has(darkFile));
+  if (!hasDark) {
+    const img = el('img', { class: 'shot-img', src: light.url, alt, loading: 'lazy', decoding: 'async' });
+    const fig = el('figure', { class: 'shot' }, img);
+    addShotCred(fig, light.file, light.url, '');
+    return fig;
+  }
   const darkUrl = `/api/v1/docs/shots/${encodeURIComponent(darkFile)}`;
-  // Both theme variants ship; CSS shows the one matching the reader's theme (a
-  // dark shot in dark/brand, a light shot in light) — mirroring the brand-logo
-  // dual-image pattern. If a dark twin isn't present the dark img falls back to
-  // the light file, so dark mode is never a broken image.
   const imgL = el('img', { class: 'shot-img shot-img--light', src: light.url, alt, loading: 'lazy', decoding: 'async' });
   const imgD = el('img', { class: 'shot-img shot-img--dark', src: darkUrl, alt, loading: 'lazy', decoding: 'async' });
   imgD.addEventListener('error', () => { if (!imgD.dataset.fellBack) { imgD.dataset.fellBack = '1'; imgD.src = light.url; } });
   const fig = el('figure', { class: 'shot shot--dual' }, imgL, imgD);
-  // Each variant is separately signed and carries its OWN credential line, gated
-  // to its theme. Best-effort: no readable credential ⇒ just the image.
   addShotCred(fig, light.file, light.url, 'shot-cred--light');
   addShotCred(fig, darkFile, darkUrl, 'shot-cred--dark');
   return fig;
@@ -8484,26 +8831,40 @@ function shotCredLine(c, file, url, themeClass = '') {
   return wrap;
 }
 
-// Markdown → block nodes. Supported (all the docs use): ATX headings, fenced
-// code, pipe tables, bullet/ordered lists with indented continuations, block
-// quotes, horizontal rules, paragraphs. `skipTitle` drops the doc's own `# `
-// heading, because the view already renders the manifest title as its <h1>.
+// Markdown to block nodes. Supports ATX headings, fenced code (including
+// indented fences inside list items), pipe tables, bullet/ordered lists with
+// preserved start numbers, callouts, block quotes, horizontal rules, and shots.
 function mdToNodes(text, { skipTitle = true } = {}) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const nodes = [];
+  const usedIds = new Map();
+  const nextHeadingId = (raw) => {
+    const base = docHeadingSlug(raw.replace(/[`*_[\]()]/g, '')) || 'section';
+    const seen = usedIds.get(base) ?? 0;
+    usedIds.set(base, seen + 1);
+    return seen ? `${base}-${seen + 1}` : base;
+  };
   let para = [];
   let titleSeen = false;
   const flushPara = () => {
     if (para.length) nodes.push(el('p', {}, ...mdInline(para.join(' '))));
     para = [];
   };
+  const calloutKind = (line) => {
+    const m = /^\*\*(Note|Warning|Tip|Important|Caution):\s+(.+?)\*\*\s*$/.exec(line);
+    if (!m) return null;
+    const raw = m[1].toLowerCase();
+    const tone = raw === 'warning' || raw === 'caution' ? 'warning' : raw === 'tip' ? 'tip' : 'note';
+    return { tone, label: m[1], title: m[2] };
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^```/.test(line)) {
+    const fence = /^```([a-z0-9_-]*)/i.exec(line);
+    if (fence) {
       flushPara();
       const body = [];
       for (i++; i < lines.length && !/^```/.test(lines[i]); i++) body.push(lines[i]);
-      nodes.push(el('pre', {}, el('code', {}, body.join('\n'))));
+      nodes.push(docCodeBlock(body.join('\n'), fence[1]));
       continue;
     }
     const legacyAnchor = /^\s*<a id="([a-z0-9][a-z0-9-]*)"><\/a>\s*$/.exec(line);
@@ -8517,11 +8878,30 @@ function mdToNodes(text, { skipTitle = true } = {}) {
       flushPara();
       if (h[1].length === 1) {
         if (skipTitle && !titleSeen) { titleSeen = true; continue; }
-        nodes.push(el('h2', {}, ...mdInline(h[2])));
+        nodes.push(el('h2', { id: nextHeadingId(h[2]) }, ...mdInline(h[2])));
       } else {
-        nodes.push(el(`h${Math.min(h[1].length + 1, 4)}`, {}, ...mdInline(h[2])));
+        const level = Math.min(h[1].length, 4);
+        nodes.push(el(`h${level}`, { id: nextHeadingId(h[2]) }, ...mdInline(h[2])));
       }
       continue;
+    }
+    // Lowered callout block: **Note: ...** / **Warning: ...** followed by a body paragraph.
+    const callout = !para.length ? calloutKind(line.trim()) : null;
+    if (callout) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      const bodyLines = [];
+      while (j < lines.length && lines[j].trim() && !/^(#{1,4}\s|```|\s*\||\s*[-*]\s|\s*\d+\.\s|\s*>|\s*<a id=|\*\*)/.test(lines[j])) {
+        bodyLines.push(lines[j].trim());
+        j++;
+      }
+      if (bodyLines.length) {
+        nodes.push(el('aside', { class: `doc-callout doc-callout--${callout.tone}` },
+          el('p', { class: 'doc-callout-title' }, el('strong', {}, `${callout.label}: ${callout.title}`)),
+          el('p', { class: 'flush' }, ...mdInline(bodyLines.join(' ')))));
+        i = j - 1;
+        continue;
+      }
     }
     if (/^\s*\|/.test(line)) {
       flushPara();
@@ -8541,16 +8921,64 @@ function mdToNodes(text, { skipTitle = true } = {}) {
     if (li) {
       flushPara();
       const ordered = !/^[-*]$/.test(li[1]);
+      const startNum = ordered ? Number(li[1].slice(0, -1)) : 1;
       const items = [];
+      const flushItemText = (item) => {
+        if (item.text.length) {
+          item.blocks.push(item.blocks.length ? el('p', {}, ...mdInline(item.text.join(' '))) : mdInline(item.text.join(' ')));
+          item.text = [];
+        }
+      };
       for (; i < lines.length; i++) {
-        const m2 = /^\s*([-*]|\d+\.)\s+(.*)$/.exec(lines[i]);
-        if (m2) { items.push(m2[2]); continue; }
-        // An indented, non-empty line continues the previous item.
-        if (items.length && /^\s{2,}\S/.test(lines[i])) { items[items.length - 1] += ` ${lines[i].trim()}`; continue; }
+        const cur = lines[i];
+        const m2 = /^\s*([-*]|\d+\.)\s+(.*)$/.exec(cur);
+        if (m2 && (!/^[-*]$/.test(m2[1])) === ordered) {
+          items.push({ text: [m2[2]], blocks: [] });
+          continue;
+        }
+        // Indented fenced code block inside the current list item.
+        const indFence = /^(\s{2,})```([a-z0-9_-]*)/i.exec(cur);
+        if (items.length && indFence) {
+          const item = items[items.length - 1];
+          flushItemText(item);
+          const indent = indFence[1].length;
+          const body = [];
+          for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) {
+            body.push(lines[i].startsWith(' '.repeat(indent)) ? lines[i].slice(indent) : lines[i].replace(/^\s+/, ''));
+          }
+          item.blocks.push(docCodeBlock(body.join('\n'), indFence[2]));
+          continue;
+        }
+        // Blank line inside a loose list: continue if followed by an indented block or same-kind list item.
+        if (!cur.trim()) {
+          let look = i + 1;
+          while (look < lines.length && !lines[look].trim()) look++;
+          if (look < lines.length) {
+            const next = lines[look];
+            const nextLi = /^\s*([-*]|\d+\.)\s+(.*)$/.exec(next);
+            const sameKind = nextLi && (!/^[-*]$/.test(nextLi[1])) === ordered;
+            if (sameKind || /^\s{2,}\S/.test(next)) {
+              if (items.length && /^\s{2,}\S/.test(next) && !/^\s{2,}```/.test(next)) flushItemText(items[items.length - 1]);
+              i = look - 1;
+              continue;
+            }
+          }
+          break;
+        }
+        // Indented continuation line inside the current list item.
+        if (items.length && /^\s{2,}\S/.test(cur)) {
+          items[items.length - 1].text.push(cur.trim());
+          continue;
+        }
         break;
       }
       i--;
-      nodes.push(el(ordered ? 'ol' : 'ul', {}, ...items.map((t) => el('li', {}, ...mdInline(t)))));
+      const listAttrs = ordered && startNum !== 1 ? { start: String(startNum) } : {};
+      nodes.push(el(ordered ? 'ol' : 'ul', listAttrs, ...items.map((item) => {
+        flushItemText(item);
+        const flat = item.blocks.flat();
+        return el('li', {}, ...flat);
+      })));
       continue;
     }
     if (/^\s*>\s?/.test(line)) {
@@ -8562,11 +8990,6 @@ function mdToNodes(text, { skipTitle = true } = {}) {
       continue;
     }
     if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flushPara(); nodes.push(el('hr', {})); continue; }
-    // Plain illustrative images (docs/img/ — vendored third-party marks like
-    // the Rancher / k3s / Helm logos): a row of small logos, NO credential
-    // line — they are not screen captures and sit deliberately outside the
-    // signed-shots contract. One or more image refs alone on a line form one
-    // row, so `![Rancher](img/…) ![k3s](img/…)` reads as a logo strip.
     if (/^\s*(?:!\[[^\]]*\]\(img\/[^)\s]+\)\s*)+$/.test(line)) {
       flushPara();
       const row = el('div', { class: 'doc-logos' });
@@ -8576,9 +8999,6 @@ function mdToNodes(text, { skipTitle = true } = {}) {
       nodes.push(row);
       continue;
     }
-    // A screenshot on its own line → a figure with a credential line. Block, not
-    // inline (mdInline has no image case): the credential needs a positioned
-    // parent, which only a block figure gives.
     const shot = /^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$/.exec(line);
     if (shot) { flushPara(); nodes.push(shotFigure(shot[1], shot[2])); continue; }
     if (!line.trim()) { flushPara(); continue; }
@@ -8617,8 +9037,7 @@ function docTarget(flat, want, anchor) {
 }
 
 // The node an anchor lands on: a legacy <a id>, a heading, or a section title
-// the bundle generator lowered to a bold line of its own (a disclosure or a note
-// keeps its title that way, so links into one still reach it).
+// the bundle generator lowered to a bold line of its own.
 function docAnchorNode(prose, anchor) {
   const slugOf = (node) => node.textContent.toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
   // Lolly's docs build turns every run of other characters into one hyphen, so a link
@@ -8626,10 +9045,84 @@ function docAnchorNode(prose, anchor) {
   const lollySlugOf = (node) => node.textContent.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const names = (node) => slugOf(node) === anchor || lollySlugOf(node) === anchor;
   const marker = [...prose.querySelectorAll('[id]')].find(node => node.id === anchor);
-  if (marker) return marker.nextElementSibling ?? marker;
+  if (marker) {
+    return marker.tagName === 'SPAN' && marker.getAttribute('aria-hidden') === 'true'
+      ? (marker.nextElementSibling ?? marker)
+      : marker;
+  }
   return [...prose.querySelectorAll('h1,h2,h3,h4')].find(names)
     ?? [...prose.querySelectorAll('p')].find(node => node.childNodes.length === 1 && node.firstElementChild?.tagName === 'STRONG' && names(node))
     ?? null;
+}
+
+function jumpToDocAnchor(prose, anchor, slug) {
+  const target = docAnchorNode(prose, anchor);
+  if (!target) return false;
+  for (const prev of prose.querySelectorAll('[data-doc-anchor]')) prev.removeAttribute('data-doc-anchor');
+  target.setAttribute('data-doc-anchor', '');
+  const nextHash = `#/docs?doc=${slug}&anchor=${encodeURIComponent(anchor)}`;
+  try { history.replaceState(null, '', nextHash); } catch { /* ignore */ }
+  renderedRouteHash = nextHash;
+  target.setAttribute('tabindex', '-1');
+  target.focus?.({ preventScroll: true });
+  target.scrollIntoView?.({ behavior: consoleReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+  return true;
+}
+
+function buildDocsNav(sections, current, oss) {
+  const groupNodes = sections.map((s) => {
+    const links = (s.docs ?? []).map((d) => el('a', {
+      href: `#/docs?doc=${d.slug}`,
+      class: d.slug === current.slug ? 'docs-link is-current' : 'docs-link',
+      'aria-current': d.slug === current.slug ? 'page' : null,
+      'data-doc-title': `${d.title ?? d.slug} ${d.summary ?? ''} ${s.title ?? ''}`.toLowerCase(),
+    }, d.title ?? d.slug));
+    return {
+      links,
+      node: el('div', { class: 'docs-group' },
+        el('div', { class: 'docs-group-h' }, ...(s.icon && NAV_ICONS[s.icon] ? [navIcon(s.icon)] : []), s.title ?? ''),
+        ...links),
+    };
+  });
+  const empty = el('p', { class: 'docs-note docs-filter-empty', hidden: 'true' }, 'No matching guides.');
+  const filter = el('input', {
+    type: 'search',
+    class: 'docs-filter',
+    placeholder: 'Filter guides…',
+    'aria-label': 'Filter documentation',
+    oninput: (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      let shown = 0;
+      for (const g of groupNodes) {
+        let groupShown = 0;
+        for (const a of g.links) {
+          const hit = !q || a.dataset.docTitle.includes(q);
+          a.hidden = !hit;
+          if (hit) { groupShown++; shown++; }
+        }
+        g.node.hidden = groupShown === 0;
+      }
+      empty.hidden = shown > 0;
+    },
+    onkeydown: (e) => {
+      if (e.key === 'Escape' && filter.value) {
+        filter.value = '';
+        filter.dispatchEvent(new Event('input'));
+      }
+    },
+  });
+  return el('nav', { class: 'docs-nav', 'aria-label': 'Documentation' },
+    filter,
+    empty,
+    ...groupNodes.map((g) => g.node),
+    oss
+      ? el('div', { class: 'docs-group' },
+          el('div', { class: 'docs-group-h' }, 'Open source'),
+          el('a', { class: 'docs-link docs-link--out', href: oss.url, target: '_blank', rel: 'noopener' },
+            `${oss.label} →`),
+          oss.note ? el('p', { class: 'docs-note' }, oss.note) : null)
+      : null,
+  );
 }
 
 async function viewDocs(main, params) {
@@ -8640,55 +9133,110 @@ async function viewDocs(main, params) {
     main.replaceChildren(el('h1', {}, 'Docs'), el('p', { class: 'empty' }, 'This deployment ships no documentation.'));
     return;
   }
+  docDarkShots = Array.isArray(index.darkShots) ? new Set(index.darkShots) : null;
   const target = docTarget(flat, params?.get?.('doc'), params?.get?.('anchor'));
   if (target.aliased) {
     // Deep-linkable under the new name; replaceState fires no hashchange.
     try { history.replaceState(null, '', `#/docs?doc=${target.slug}${target.anchor ? `&anchor=${encodeURIComponent(target.anchor)}` : ''}`); } catch { /* ignore */ }
     renderedRouteHash = location.hash;
   }
-  const current = flat.find((d) => d.slug === target.slug) ?? flat[0];
-  // Rebuilt per view so a manifest change lands without a reload.
+  const currentIdx = Math.max(0, flat.findIndex((d) => d.slug === target.slug));
+  const current = flat[currentIdx] ?? flat[0];
   docPathToSlug = new Map(flat.map((d) => [d.path ?? `${d.slug}.md`, d.slug]));
   docCurrentSlug = current.slug;
   docCurrentDir = (current.path ?? '').includes('/') ? current.path.replace(/\/[^/]*$/, '') : '';
 
-  // Left rail: the manifest's own grouping, plus the open-source docs when a
-  // Lolly deployment is reachable from here (served shell or instance.appUrl).
-  const nav = el('nav', { class: 'docs-nav', 'aria-label': 'Documentation' },
-    ...sections.map((s) => el('div', { class: 'docs-group' },
-      // Per-topic icon (docs.json `icon`, an id from NAV_ICONS) — the same
-      // stroke set the main rail uses, so the docs nav speaks the console's
-      // own iconography rather than growing a second dialect.
-      el('div', { class: 'docs-group-h' }, ...(s.icon && NAV_ICONS[s.icon] ? [navIcon(s.icon)] : []), s.title ?? ''),
-      ...(s.docs ?? []).map((d) => el('a', {
-        href: `#/docs?doc=${d.slug}`,
-        class: d.slug === current.slug ? 'docs-link is-current' : 'docs-link',
-        'aria-current': d.slug === current.slug ? 'page' : null,
-      }, d.title ?? d.slug)))),
-    index.oss
-      ? el('div', { class: 'docs-group' },
-          el('div', { class: 'docs-group-h' }, 'Open source'),
-          el('a', { class: 'docs-link docs-link--out', href: index.oss.url, target: '_blank', rel: 'noopener' },
-            `${index.oss.label} →`),
-          index.oss.note ? el('p', { class: 'docs-note' }, index.oss.note) : null)
-      : null,
-  );
+  const nav = buildDocsNav(sections, current, index.oss);
+  const mobileSwitcher = el('details', { class: 'docs-switcher' },
+    el('summary', {}, el('span', { class: 'docs-switcher-kicker' }, 'Guides'), el('span', { class: 'docs-switcher-current' }, current.title ?? current.slug)),
+    el('div', { class: 'docs-switcher-list' },
+      ...sections.map((s) => el('div', { class: 'docs-group' },
+        el('div', { class: 'docs-group-h' }, s.title ?? ''),
+        ...(s.docs ?? []).map((d) => el('a', {
+          href: `#/docs?doc=${d.slug}`,
+          class: d.slug === current.slug ? 'docs-link is-current' : 'docs-link',
+          'aria-current': d.slug === current.slug ? 'page' : null,
+        }, d.title ?? d.slug))))));
 
   const prose = el('article', { class: 'doc-prose' }, el('p', { class: 'muted flush' }, 'Loading…'));
+  const tocHost = el('aside', { class: 'docs-toc', 'aria-label': 'On this page', hidden: 'true' });
+
+  // Intercept same-page #anchor links (inline links, path chooser, and TOC) so
+  // jumping within a guide scrolls in place without tearing down the view.
+  const handleSameDocJump = (ev) => {
+    const link = ev.target?.closest?.('a[href]');
+    if (!link || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button) return;
+    const href = link.getAttribute('href') || '';
+    if (!href.startsWith('#/docs?')) return;
+    const q = new URLSearchParams(href.slice('#/docs?'.length));
+    const anchor = q.get('anchor');
+    if (anchor && q.get('doc') === current.slug && jumpToDocAnchor(prose, anchor, current.slug)) {
+      ev.preventDefault();
+    }
+  };
+  prose.addEventListener('click', handleSameDocJump);
+  tocHost.addEventListener('click', handleSameDocJump);
+
+  const prevDoc = currentIdx > 0 ? flat[currentIdx - 1] : null;
+  const nextDoc = currentIdx < flat.length - 1 ? flat[currentIdx + 1] : null;
+  const pager = (prevDoc || nextDoc)
+    ? el('nav', { class: 'docs-pager', 'aria-label': 'Adjacent guides' },
+        prevDoc
+          ? el('a', { class: 'docs-pager-link docs-pager-prev', href: `#/docs?doc=${prevDoc.slug}` },
+              el('span', { class: 'docs-pager-dir' }, '← Previous'),
+              el('span', { class: 'docs-pager-title' }, prevDoc.title ?? prevDoc.slug))
+          : el('span', {}),
+        nextDoc
+          ? el('a', { class: 'docs-pager-link docs-pager-next', href: `#/docs?doc=${nextDoc.slug}` },
+              el('span', { class: 'docs-pager-dir' }, 'Next →'),
+              el('span', { class: 'docs-pager-title' }, nextDoc.title ?? nextDoc.slug))
+          : el('span', {}))
+    : null;
+
+  const articleWrap = el('div', { class: 'docs-article' },
+    el('header', { class: 'docs-header' },
+      el('h1', {}, current.title ?? current.slug),
+      current.summary ? el('p', { class: 'sub' }, current.summary) : null),
+    prose,
+    pager);
+
   main.replaceChildren(
-    el('h1', {}, current.title ?? current.slug),
-    current.summary ? el('p', { class: 'sub' }, current.summary) : null,
-    el('div', { class: 'docs-layout' }, nav, el('div', { class: 'card' }, prose)),
+    mobileSwitcher,
+    el('div', { class: 'docs-layout' }, nav, articleWrap, tocHost),
   );
   try {
     prose.replaceChildren(...mdToNodes(await apiText(`/api/v1/docs/${current.slug}`)));
     const heading = target.anchor ? docAnchorNode(prose, target.anchor) : null;
     if (heading) heading.setAttribute('data-doc-anchor', '');
+    // Populate sticky right-hand "On this page" TOC when the guide has >= 2 sections.
+    const tocHeadings = [...prose.querySelectorAll('h2[id], h3[id]')];
+    if (tocHeadings.length >= 2) {
+      const tocLinks = new Map();
+      const list = el('ul', { class: 'docs-toc-list' }, ...tocHeadings.map((hd) => {
+        const a = el('a', {
+          class: `docs-toc-link${hd.tagName === 'H3' ? ' is-sub' : ''}`,
+          href: `#/docs?doc=${current.slug}&anchor=${encodeURIComponent(hd.id)}`,
+          'data-doc-jump': hd.id,
+        }, hd.textContent.trim());
+        tocLinks.set(hd.id, a);
+        return el('li', {}, a);
+      }));
+      tocHost.replaceChildren(el('div', { class: 'docs-toc-title' }, 'On this page'), list);
+      tocHost.hidden = false;
+      if (typeof IntersectionObserver === 'function') {
+        const setActive = (id) => {
+          for (const [k, a] of tocLinks) a.classList.toggle('is-active', k === id);
+        };
+        const observer = new IntersectionObserver((entries) => {
+          const hit = entries.find((e) => e.isIntersecting);
+          if (hit?.target?.id) setActive(hit.target.id);
+        }, { rootMargin: '-72px 0px -70% 0px', threshold: 0 });
+        for (const hd of tocHeadings) observer.observe(hd);
+      }
+    }
   } catch (e) {
     prose.replaceChildren(el('p', { class: 'empty' }, `Couldn’t load this page: ${e.message}`));
   }
-  // A tapped-open credential line closes on Escape or an outside click — the pointer
-  // reveal (hover/focus) needs no JS, but a tap toggle does. Scoped to this view.
   const closeCreds = (ev) => {
     for (const w of document.querySelectorAll('.shot-cred[data-open]')) {
       if (ev.type === 'keydown' || !w.contains(ev.target)) {
@@ -8697,8 +9245,6 @@ async function viewDocs(main, params) {
       }
     }
   };
-  // Registered once for the page, not once per visit: this view has no teardown
-  // hook, so a per-visit pair stacked on every navigation back to Docs.
   if (!globalThis.__lwDocCredsBound) {
     globalThis.__lwDocCredsBound = true;
     document.addEventListener('click', closeCreds);
@@ -8732,6 +9278,7 @@ const NAV_ICONS = {
   grants: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
   preview: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
   flags: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
+  'first-use': '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',
   brandPages: '<path d="M4 4h16v16H4z"/><path d="M4 9h16"/><path d="M9 14h6"/><path d="M9 17h3"/>',
   injectables: '<path d="M12 2v20"/><path d="M2 12h20"/><path d="M12 2l3 3-3 3-3-3z"/><circle cx="12" cy="12" r="2.5"/>',
   limits: '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
@@ -8884,6 +9431,7 @@ const VIEWS = {
   instance: { title: 'Settings', render: viewInstance },
   design: { title: 'Design system', render: viewDesignSystem },
   'brand-pages': { title: 'Brand pages', render: viewBrandPages },
+  'first-use': { title: 'First-use experience', render: main => renderFirstExperienceView(main, { el, api, toast, canEdit: canAction('policy.edit') }) },
   flags: { title: 'Feature flags', render: viewFeatureFlags },
   limits: { title: 'Limits and quotas', render: viewLimits },
   fleet: { title: 'Connected apps', render: viewFleet },
@@ -8959,7 +9507,7 @@ const NAV_TERMS = {
   users: 'invite invitations accounts requests', grants: 'grants roles rights',
   tokens: 'api scim service provisioning credentials', instance: 'deployment configuration preferences',
   injectables: 'injectables banners resources', fleet: 'fleet clients versions', rooms: 'collaboration sessions',
-  design: 'brand palette colour typography logo tokens', flags: 'features toggles',
+  design: 'brand palette colour typography logo tokens', 'first-use': 'welcome onboarding featured tools utilities theme default view favourites', flags: 'features toggles',
 };
 
 // The count after the Approvals label, drawn from the cached value.
@@ -8978,7 +9526,7 @@ function consoleNavigation(current) {
     const opened = group.ids.includes(current);
     const node = el(group.collapsible ? 'details' : 'section', {
       class: 'rail-group', 'aria-label': group.title, open: group.collapsible && opened ? '' : null,
-      hidden: group.searchOnly ? '' : null,
+      hidden: group.searchOnly ? '' : null, 'data-search-only': group.searchOnly ? '' : null,
     }, group.title === 'Settings' ? null : el(group.collapsible ? 'summary' : 'h2', { class: 'rail-group-title' }, group.title),
     ...group.ids.map(id => el('a', { href: `#/${id}`, 'aria-current': id === active && !group.searchOnly ? 'page' : null,
       title: VIEWS[id].title, 'data-search': NAV_TERMS[id] ?? '' }, navIcon(id), el('span', {}, VIEWS[id].title),
@@ -9016,10 +9564,50 @@ function consoleNavigation(current) {
   return el('nav', { id: 'rail-nav', 'aria-label': 'Console sections' }, picker, search, ...groups.map(({ node }) => node), empty);
 }
 
+function consoleReducedMotion() {
+  try { return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches; }
+  catch { return false; }
+}
+
+function runConsoleTransition(mutate) {
+  if (typeof document !== 'undefined' && !consoleReducedMotion() && typeof document.startViewTransition === 'function') {
+    document.startViewTransition(mutate);
+    return;
+  }
+  mutate();
+}
+
+function syncRailCurrent(rail, current) {
+  const active = SETTINGS_ROUTES.includes(current) ? 'instance' : current;
+  const picker = rail.querySelector('.mobile-section-picker');
+  if (picker) picker.value = current;
+  for (const link of rail.querySelectorAll('#rail-nav a[href^="#/"]')) {
+    const searchOnly = link.closest('.rail-group')?.hasAttribute('data-search-only');
+    if (!searchOnly && link.getAttribute('href') === `#/${active}`) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+    if (link.getAttribute('href') === `#/${current}`) {
+      const details = link.closest('details.rail-group');
+      if (details && !details.hasAttribute('data-search-only')) details.open = true;
+    }
+  }
+  paintWaitingCount();
+}
+
 function shell(current, content) {
+  $app.classList.remove('public');
+  const sessionKey = `${session?.user?.email ?? ''}:${session?.user?.role ?? ''}:${instanceName}:${session?.providerLogoutPath ?? ''}`;
+  const existingRail = $app.querySelector(':scope > aside.rail');
+  const existingMain = $app.querySelector(':scope > main');
+  if (existingRail && existingMain && existingRail.getAttribute('data-session-key') === sessionKey) {
+    syncRailCurrent(existingRail, current);
+    runConsoleTransition(() => existingMain.replaceWith(content));
+    applyRailState();
+    document.querySelector('#rail-nav a[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    return;
+  }
   const logo = brandLogoEl('brand-logo--rail');
   $app.replaceChildren(
-    el('aside', { class: 'rail' },
+    el('aside', { class: 'rail', 'data-session-key': sessionKey },
       logo
         ? el('div', { class: 'brand brand--logo' }, logo, el('small', { class: 'brand-sub' }, instanceName))
         : el('div', { class: 'brand' }, el('span', { class: 'brand-name' }, instanceName), el('small', {}, 'Administration')),
@@ -9187,12 +9775,32 @@ async function refreshWaitingCount() {
   return waitingCount;
 }
 
+const SESSION_TTL_MS = 60_000;
+let sessionCheckedAt = 0;
+let sessionRefreshPromise = null;
+function revalidateSessionInBackground() {
+  if (sessionRefreshPromise || !session?.console) return;
+  sessionRefreshPromise = api('/api/auth/session').then(
+    (next) => {
+      session = next;
+      sessionCheckedAt = Date.now();
+    },
+    (failure) => {
+      if (failure?.status === 401) {
+        session = null;
+        sessionCheckedAt = 0;
+        void signInGate();
+      }
+    },
+  ).finally(() => { sessionRefreshPromise = null; });
+}
+
 let disposeAgentView = null;
 async function route() {
   if (activeAccountInspector) {
     const inspector = activeAccountInspector, targetHash = location.hash;
     const proceed = () => {
-      inspector.close(false);
+      inspector.close(false, true);
       history.replaceState(null, '', `${location.pathname}${location.search}${targetHash}`);
       void route();
     };
@@ -9201,7 +9809,7 @@ async function route() {
       inspector.requestDiscard(proceed);
       return;
     }
-    inspector.close(false);
+    inspector.close(false, true);
   }
   if (activeToolPolicyEditor) {
     const targetHash = location.hash;
@@ -9220,9 +9828,8 @@ async function route() {
   disposeAgentView?.(); disposeAgentView = null;
   releaseSubmissionFiles();
   renderedRouteHash = location.hash;
-  if (session?.console) {
-    try { session = await api('/api/auth/session'); }
-    catch (failure) { if (failure.status === 401) { await signInGate(); return; } }
+  if (session?.console && sessionCheckedAt > 0 && Date.now() - sessionCheckedAt >= SESSION_TTL_MS) {
+    revalidateSessionInBackground();
   }
   // Every navigation asks again; the rail below paints the cached count first.
   const counting = publicMode ? Promise.resolve(null) : refreshWaitingCount();
@@ -9255,17 +9862,27 @@ async function route() {
   const view = VIEWS[id] ?? VIEWS.overview;
   // id + tabindex make <main> the skip-link target and focus anchor.
   const main = el('main', { id: 'main', tabindex: '-1' });
+  const hasSettingsBack = SETTINGS_ROUTES.includes(id) && canView('instance');
+  if (hasSettingsBack) main.append(el('p', { class: 'settings-back' }, el('a', { href: '#/instance' }, '← Settings')));
   (publicMode ? publicShell : shell)(id, main);
-  // Loading state: shown synchronously, swapped when the view resolves (or is
-  // replaced by the view's own empty/error state / the catch below).
+  // Loading state: shown synchronously, swapped in the same microtask when the
+  // view + alerts settle so content never shifts vertically after first paint.
   const loading = loadingCard(view.title);
   main.append(loading);
-  const alerts = publicMode ? Promise.resolve([]) : deploymentAlerts();
+  const alertsPromise = publicMode ? Promise.resolve([]) : deploymentAlerts();
+  let alertList = [];
   try {
     if (!publicMode && (id === 'instance' || LEGACY_INSTANCE_VIEWS.includes(id)) && !canView(id)) throw Object.assign(new Error('Permission required'), { status: 403 });
-    await view.render(main, params);
+    [, alertList] = await Promise.all([view.render(main, params), alertsPromise]);
   } catch (err) {
+    alertList = await alertsPromise;
     loading.remove();
+    if (err.status === 401) {
+      session = null;
+      sessionCheckedAt = 0;
+      await signInGate();
+      return;
+    }
     if (err.status === 403) {
       main.append(el('h1', {}, view.title),
         el('p', { class: 'sub' }, 'This section needs a permission your account does not have. An administrator can grant it.'),
@@ -9280,9 +9897,14 @@ async function route() {
     }
   }
   loading.remove();
-  showAlertBanner(main, await alerts);
+  showAlertBanner(main, alertList);
   if (!main.isConnected) return;
-  if (SETTINGS_ROUTES.includes(id) && canView('instance')) main.prepend(el('p', { class: 'settings-back' }, el('a', { href: '#/instance' }, '← Settings')));
+  if (hasSettingsBack && !main.querySelector(':scope > .settings-back')) {
+    const backEl = el('p', { class: 'settings-back' }, el('a', { href: '#/instance' }, '← Settings'));
+    const bannerEl = main.querySelector(':scope > .alert-banner');
+    if (bannerEl) bannerEl.after(backEl);
+    else main.prepend(backEl);
+  }
   document.title = `${view.title} · ${instanceName}`;
   // Focus the view heading and announce it, so keyboard/SR users re-orient after
   // a navigation (or a mutation-triggered re-render) instead of losing focus.
@@ -9349,7 +9971,7 @@ function applyRailState() {
 function toggleRail() {
   const next = !railCollapsed();
   try { localStorage.setItem(RAIL_KEY, next ? '1' : '0'); } catch { /* private mode */ }
-  applyRailState();
+  runConsoleTransition(() => applyRailState());
   announce(next ? 'Sidebar collapsed' : 'Sidebar expanded');
 }
 function railToggleBtn() {
@@ -9392,11 +10014,20 @@ function syncThemeButton(btn) {
   btn.setAttribute('title', `Theme: ${THEME_META[cur].label}. Switch to ${THEME_META[next].label}.`);
 }
 function setTheme(name) {
-  document.documentElement.setAttribute('data-theme', name);
-  try { localStorage.setItem(THEME_KEY, name); } catch { /* private mode — session-only */ }
+  runConsoleTransition(() => {
+    document.documentElement.setAttribute('data-theme', name);
+    try { localStorage.setItem(THEME_KEY, name); } catch { /* private mode - session-only */ }
+    const btn = document.getElementById('theme-toggle');
+    if (btn) syncThemeButton(btn);
+    applyThemeChrome();
+  });
   const btn = document.getElementById('theme-toggle');
-  if (btn) syncThemeButton(btn);
-  applyThemeChrome();
+  if (btn && !consoleReducedMotion()) {
+    btn.querySelector('svg')?.animate?.(
+      [{ transform: 'rotate(-28deg) scale(0.86)' }, { transform: 'none' }],
+      { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+    );
+  }
 }
 function cycleTheme() {
   const next = THEMES[(THEMES.indexOf(activeTheme()) + 1) % THEMES.length];
@@ -9416,39 +10047,44 @@ function mountThemeToggle() {
 }
 
 async function boot() {
-  try {
-    const health = await api('/healthz');
+  if (typeof globalThis !== 'undefined' && typeof globalThis.__LW_CONSOLE_PROBE__ === 'function') {
+    globalThis.__LW_CONSOLE_PROBE__({
+      consoleNavigation, renderProjectDetail, actSessionObj, actToolObj, actProjectObj,
+      setReleaseSession: (value) => { session = value; },
+    });
+    return;
+  }
+  const healthPromise = api('/healthz').catch(() => null);
+  const brandPromise = applyBrandChrome().catch(() => {});
+  const configPromise = api('/api/auth/config').catch(() => null);
+  const sessionPromise = api('/api/auth/session').then(
+    (data) => ({ ok: true, data }),
+    (error) => ({ ok: false, error }),
+  );
+  const [health, , cfg, sessResult] = await Promise.all([
+    healthPromise, brandPromise, configPromise, sessionPromise,
+  ]);
+  if (health) {
     instanceName = health.name;
     if (typeof health.appUrl === 'string' && /^https?:\/\//.test(health.appUrl)) {
       lollyAppUrl = health.appUrl.replace(/\/+$/, '');
     }
     document.title = `${health.name} · Console`;
-  } catch { /* keep default */ }
-  // Brand the sign-in gate from the unauthenticated /api/brand endpoint, so the
-  // login screen inherits the instance's colours + fonts even on a gated
-  // instance (where the catalog itself is auth-only).
-  await applyBrandChrome().catch(() => {});
+  }
   updateFavicon();
   mountThemeToggle();
   applyRailState();
   window.addEventListener('resize', () => {
     for (const table of document.querySelectorAll('.tbl-scroll')) table.dispatchEvent(new Event('console-panel-visible'));
   });
-  // The instance's IdP display name (instance.json idp.displayName) — any OIDC
-  // issuer works, open/sovereign providers first-class; unset → generic "SSO".
-  try {
-    authConfig = await api('/api/auth/config');
+  if (cfg) {
+    authConfig = cfg;
     if (authConfig?.providerName) idpDisplayName = authConfig.providerName;
-  } catch { /* gate below re-fetches; views fall back to the generic name */ }
-  try {
-    session = await api('/api/auth/session');
-  } catch {
-    // Public sandbox: let an anonymous visitor read the docs without signing in,
-    // but only on a public route — every other path still gates, so admin
-    // sign-in stays reachable at /admin. The server mirrors this via publicDocs.
+  }
+  if (!sessResult.ok) {
     if (authConfig?.publicDocs && PUBLIC_VIEWS.has(currentRouteId())) {
       publicMode = true;
-      document.getElementById('theme-toggle')?.remove(); // the public header owns the toggle
+      document.getElementById('theme-toggle')?.remove();
       window.addEventListener('hashchange', route);
       await route();
       return;
@@ -9456,16 +10092,18 @@ async function boot() {
     await signInGate();
     return;
   }
+  session = sessResult.data;
+  sessionCheckedAt = Date.now();
   if (session.kind !== 'member') {
     gate([el('p', { class: 'gate-lede' }, 'You’re here on a guest link. Sign in with your work account to manage the deployment.')]);
     return;
   }
-  // Signed in: richer theming from the governed catalog (same tokens as the gate
-  // saw, plus any surface tint the pack defines). Idempotent over the gate's.
-  await applyPackTheme();
-  updateFavicon();
+  // Signed in: start route rendering while pack theming refines in parallel.
   window.addEventListener('hashchange', route);
-  await route();
+  await Promise.all([
+    route(),
+    applyPackTheme().then(() => updateFavicon()).catch(() => {}),
+  ]);
 }
 
 boot();
