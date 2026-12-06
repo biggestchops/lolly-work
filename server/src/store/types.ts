@@ -52,6 +52,7 @@ import type { RenderApiStore } from '../render-api/types.ts';
 import type { BrandPageStore } from '../brand-pages/types.ts';
 import type { BrandEditStore } from '../brand/edit-store.ts';
 import type { UploadStore } from '../uploads/scoped.ts';
+import type { CampaignAndTriggerStore } from '../campaigns/store.ts';
 import type { ProjectFileLimits, ProjectFileRecord, ProjectFileReservation } from '../projects/files.ts';
 import type { ProjectAccess } from '../rbac/project-access.ts';
 import { sha256Hex } from '../lib/crypto.ts';
@@ -1315,7 +1316,7 @@ export interface CatalogDeliverySnapshot {
   bytes: Buffer; until: number; toolIds: string[]; assetIds: string[];
 }
 
-export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, BrandPageStore, BrandEditStore, PasskeyStore, SubjectStore, UploadStore {
+export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, BrandPageStore, BrandEditStore, PasskeyStore, SubjectStore, UploadStore, CampaignAndTriggerStore {
   getCommentThread(id: string): Promise<CommentThread | null>;
   listCommentThreads(sessionId: string): Promise<CommentThread[]>;
   createCommentThread(thread: CommentThread): Promise<'created' | 'exists' | 'limit'>;
@@ -1613,7 +1614,9 @@ export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, Bra
   // the requesting principal; destination credentials never enter this store.
   putDelivery(delivery: DeliveryRecord): Promise<void>;
   /** Atomically own one queued, failed or newly approved attempt across replicas. */
-  claimDelivery(delivery: DeliveryRecord): Promise<DeliveryRecord | null>;
+  claimDelivery(deliveryOrId: DeliveryRecord | string, now?: string): Promise<DeliveryRecord | null>;
+  listDueDeliveries(now: string, limit: number): Promise<DeliveryRecord[]>;
+  listCampaignDeliveries(campaignId: string, principal?: string): Promise<DeliveryRecord[]>;
   getDelivery(id: string, principal: string): Promise<DeliveryRecord | null>;
   listDeliveries(principal: string): Promise<DeliveryRecord[]>;
   findDeliveryByIdempotency(principal: string, key: string): Promise<DeliveryRecord | null>;

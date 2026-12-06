@@ -27,7 +27,7 @@
  *    next state, and approvals/revision.ts stores that state.
  */
 
-export type SubjectType = 'asset' | 'tool-change' | 'config' | 'guest-link' | 'delivery' | 'source-review' | 'export-review' | 'brand-page' | 'brand-edit' | 'company-profile' | 'partner-kit';
+export type SubjectType = 'asset' | 'tool-change' | 'config' | 'guest-link' | 'delivery' | 'source-review' | 'export-review' | 'brand-page' | 'brand-edit' | 'company-profile' | 'partner-kit' | 'campaign-slice';
 
 export type ApprovalState = 'submitted' | 'in_review' | 'approved' | 'rejected' | 'withdrawn';
 
@@ -73,6 +73,8 @@ export interface Approval {
   companyProfile?: import('../programmes/profile-routes.ts').CompanyProfileApproval;
   /** A company kit change with any proposed bytes held until the decision. */
   partnerKit?: import('../programmes/kit-routes.ts').CompanyKitApproval;
+  /** A coordinate slice of a campaign edition bound to its cells digest. */
+  campaignSlice?: { campaignId: string; editionId: string; sliceKey: string; selector: Record<string, string>; cellsDigest: string; cellCount: number };
   id: string;
   subjectType: SubjectType;
   subjectRef: string;

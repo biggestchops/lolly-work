@@ -1,5 +1,9 @@
 import { validateBrandfolderDelivery, type BrandfolderDeliveryOptions } from '../delivery/brandfolder.ts';
 import { validateCloudinaryDelivery, type CloudinaryDeliveryOptions } from '../delivery/cloudinary.ts';
+import { validateOptimizelyCmpDelivery, type OptimizelyCmpDeliveryOptions } from '../delivery/optimizely-cmp.ts';
+import { validateGitPrDelivery, type GitPrDeliveryOptions } from '../delivery/git-pr.ts';
+import { DATA_SOURCE_KINDS, type ConfigDataSource } from '../data-sources/types.ts';
+import { validateDataSourceConfig } from '../data-sources/registry.ts';
 import type { ActivityPolicy } from '../policy/activity.ts';
 /**
  * Instance configuration (plans/01 §4). One JSON file + secrets from env.
@@ -411,6 +415,7 @@ export interface InstanceConfig {
     maxBytes: number;
     destinations: ConfigDeliveryDestination[];
   };
+  dataSources: ConfigDataSource[];
   /**
    * CDN providers in front of this instance's hostnames (edge/config.ts, plan
    * 80). Jurisdiction is decided per hostname: under "eu-only" (the default) a
@@ -736,6 +741,7 @@ export const DEFAULTS: InstanceConfig = {
     extCache: { maxBytes: 64 * 1024 * 1024, maxItemBytes: 2 * 1024 * 1024 },
   },
   delivery: { maxBytes: 64 * 1024 * 1024, destinations: [] },
+  dataSources: [],
   edge: EDGE_DEFAULTS,
   blobs: { driver: 'pg' },
   automation: { callbacks: { allowedOrigins: [] }, tokenLimits: { ...TOKEN_LIMIT_SEED } },
@@ -1336,11 +1342,15 @@ export function parseConfig(json: string): InstanceConfig {
       throw new Error(`invalid delivery destination ${destination.id} approvalChain`);
     }
     if (destination.projectFiles !== undefined && (typeof destination.projectFiles !== 'boolean'
-      || !['brandfolder', 'cloudinary'].includes(destination.kind))) throw new Error('projectFiles is supported only on DAM delivery destinations');
+      || !['brandfolder', 'cloudinary', 'optimizely-cmp'].includes(destination.kind))) throw new Error('projectFiles is supported only on DAM delivery destinations');
     if (destination.kind === 'brandfolder') {
       validateBrandfolderDelivery(destination.options as unknown as BrandfolderDeliveryOptions);
     } else if (destination.kind === 'cloudinary') {
       validateCloudinaryDelivery(destination.options as unknown as CloudinaryDeliveryOptions);
+    } else if (destination.kind === 'optimizely-cmp') {
+      validateOptimizelyCmpDelivery(destination.options as unknown as OptimizelyCmpDeliveryOptions);
+    } else if (destination.kind === 'git-pr') {
+      validateGitPrDelivery(destination.options as unknown as GitPrDeliveryOptions);
     } else if (destination.kind === 's3') {
       const bucket = destination.options?.bucket;
       if (typeof bucket !== 'string' || !bucket.trim()) throw new Error(`s3 delivery destination ${destination.id} needs options.bucket`);
@@ -1374,6 +1384,22 @@ export function parseConfig(json: string): InstanceConfig {
         throw new Error(`https delivery destination ${destination.id} options.url must be an HTTPS URL without embedded credentials or a fragment`);
       }
     }
+  }
+  if (!Array.isArray(cfg.dataSources)) throw new Error('dataSources must be a list');
+  const dataSourceIds = new Set<string>();
+  for (const ds of cfg.dataSources) {
+    if (!ds || typeof ds !== 'object' || Array.isArray(ds)) throw new Error('each dataSource must be an object');
+    if (!ds.id || !/^[a-z0-9][a-z0-9-]*$/.test(ds.id)) throw new Error(`invalid dataSource id: ${String(ds.id)}`);
+    if (dataSourceIds.has(ds.id)) throw new Error(`duplicate dataSource id: ${ds.id}`);
+    dataSourceIds.add(ds.id);
+    if (!DATA_SOURCE_KINDS.includes(ds.kind)) throw new Error(`unknown dataSource kind: ${String(ds.kind)}`);
+    if (!ds.label?.trim()) throw new Error(`dataSource ${ds.id} needs a label`);
+    if (!ds.credentialRef?.trim()) throw new Error(`dataSource ${ds.id} needs credentialRef`);
+    if (ds.groups !== undefined && ds.groups !== '*'
+      && (!Array.isArray(ds.groups) || ds.groups.some((g) => typeof g !== 'string' || !g.trim()))) {
+      throw new Error(`dataSource ${ds.id} groups must be '*' or non-empty strings`);
+    }
+    validateDataSourceConfig(ds);
   }
   if (cfg.blobs.driver !== 'pg' && cfg.blobs.driver !== 's3') throw new Error(`unknown blobs.driver: ${cfg.blobs.driver} (pg | s3)`);
   if (cfg.blobs.driver === 's3' && !cfg.blobs.s3?.bucket) throw new Error('blobs.driver "s3" requires blobs.s3.bucket');

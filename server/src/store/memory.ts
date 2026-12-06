@@ -57,6 +57,7 @@ import { createMemoryBrandPageStore } from '../brand-pages/store.ts';
 import { createMemoryBrandEditStore } from '../brand/edit-store.ts';
 import { createMemoryRenderApiStore } from '../render-api/store.ts';
 import { createMemoryUploadStore } from '../uploads/memory.ts';
+import { createMemoryCampaignAndTriggerStore } from '../campaigns/store.ts';
 import {
   COMMENT_NOTICE_COUNT_MAX, SESSION_REVISION_LIMIT, UNRECORDED_CALLBACK_ATTEMPT, automationCallbackSummary, commentNoticeId, effectiveGroups, noticeKeepCount, noticeListLimit, validateProjectTransferMetadataLimits,
   type ProjectTransferMetadata,
@@ -323,6 +324,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     ...brandPages,
     ...brandEdits,
     ...createMemoryUploadStore(),
+    ...createMemoryCampaignAndTriggerStore(),
     ...createMemoryOidcLogout(),
     ...passkeys.store,
     brandPersistence: 'ephemeral',
@@ -977,14 +979,38 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
       else delete next.error;
       deliveries.set(delivery.id, structuredClone(next));
     },
-    async claimDelivery(delivery) {
-      const current = deliveries.get(delivery.id);
-      if (!current || current.principal !== delivery.principal || current.state !== delivery.state
-        || current.attempt !== delivery.attempt || !['queued', 'failed', 'awaiting-approval'].includes(current.state)) return null;
-      const claimed: DeliveryRecord = { ...current, state: 'delivering', attempt: current.attempt + 1, updatedAt: new Date().toISOString() };
+    async claimDelivery(deliveryOrId, now) {
+      const atIso = now ?? new Date().toISOString();
+      const atMs = Date.parse(atIso);
+      const current = typeof deliveryOrId === 'string' ? deliveries.get(deliveryOrId) : deliveries.get(deliveryOrId.id);
+      if (!current) return null;
+      if (typeof deliveryOrId === 'string') {
+        if (current.state !== 'queued') return null;
+      } else if (
+        current.principal !== deliveryOrId.principal || current.state !== deliveryOrId.state
+        || current.attempt !== deliveryOrId.attempt || !['queued', 'failed', 'awaiting-approval'].includes(current.state)
+      ) {
+        return null;
+      }
+      if (current.deliverNotBefore && Date.parse(current.deliverNotBefore) > atMs) return null;
+      const claimed: DeliveryRecord = { ...current, state: 'delivering', attempt: current.attempt + 1, updatedAt: atIso };
       delete claimed.error;
       deliveries.set(claimed.id, structuredClone(claimed));
       return structuredClone(claimed);
+    },
+    async listDueDeliveries(now, limit) {
+      const nowMs = Date.parse(now);
+      return [...deliveries.values()]
+        .filter((d) => d.state === 'queued' && (!d.deliverNotBefore || Date.parse(d.deliverNotBefore) <= nowMs))
+        .sort((a, b) => (a.deliverNotBefore ?? a.createdAt).localeCompare(b.deliverNotBefore ?? b.createdAt) || a.id.localeCompare(b.id))
+        .slice(0, Math.max(0, limit))
+        .map((d) => structuredClone(d));
+    },
+    async listCampaignDeliveries(campaignId, principal) {
+      return [...deliveries.values()]
+        .filter((d) => d.campaignId === campaignId && (principal === undefined || d.principal === principal))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+        .map((d) => structuredClone(d));
     },
     async getDelivery(id, principal) {
       const delivery = deliveries.get(id);

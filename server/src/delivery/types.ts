@@ -6,7 +6,7 @@
  * write, and a delivery is one immutable request to put one permitted file there.
  */
 
-export const DELIVERY_DESTINATION_KINDS = ['s3', 'webdav', 'https', 'brandfolder', 'cloudinary'] as const;
+export const DELIVERY_DESTINATION_KINDS = ['s3', 'webdav', 'https', 'brandfolder', 'cloudinary', 'optimizely-cmp', 'git-pr'] as const;
 export type DeliveryDestinationKind = (typeof DELIVERY_DESTINATION_KINDS)[number];
 
 export interface ConfigDeliveryDestination {
@@ -50,7 +50,16 @@ export type DeliveryState =
   | 'rejected'
   | 'cancelled';
 
-export interface DeliveryProgress { phase: 'creating' | 'created'; remoteId?: string }
+export interface DeliveryProgress {
+  phase: 'creating' | 'created' | 'uploaded' | 'attached' | 'packet-creating' | 'packet-created' | 'committed' | 'pr-creating' | 'completed';
+  remoteId?: string;
+  taskAttached?: boolean;
+  packetAssetId?: string;
+  packetTaskAttached?: boolean;
+  commitSha?: string;
+  branch?: string;
+  prUrl?: string;
+}
 
 /** Durable history for one immutable file and destination request. */
 export interface DeliveryRecord {
@@ -89,6 +98,17 @@ export interface DeliveryRecord {
   createdAt: string;
   updatedAt: string;
   deliveredAt?: string;
+  deliverNotBefore?: string;
+  packetBlobKey?: string;
+  packetSha256?: string;
+  campaignId?: string;
+  editionId?: string;
+}
+
+export interface DeliveryPacketInput {
+  bytes: Uint8Array;
+  sha256: string;
+  json?: Record<string, unknown>;
 }
 
 export interface DeliveryInput {
@@ -102,6 +122,7 @@ export interface DeliveryInput {
   format: string;
   contentType: string;
   sha256: string;
+  packet?: DeliveryPacketInput;
 }
 
 export interface DeliveryReceipt {

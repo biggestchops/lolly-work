@@ -114,6 +114,20 @@ export function createWebdavDeliveryProvider(
       if (stored.byteLength !== input.bytes.byteLength || deliveredSha256 !== input.sha256.toLowerCase()) {
         throw new Error('webdav delivery digest mismatch');
       }
+      if (input.packet) {
+        const packetUrl = resourceUrl(root, `${remoteId}.packet.json`);
+        const putPacket = await fetchImpl(packetUrl, {
+          method: 'PUT',
+          redirect: 'error',
+          headers: {
+            authorization,
+            'content-type': 'application/json',
+            'content-length': String(input.packet.bytes.byteLength),
+          },
+          body: Buffer.from(input.packet.bytes.buffer, input.packet.bytes.byteOffset, input.packet.bytes.byteLength),
+        });
+        if (!putPacket.ok) throw new Error(`webdav delivery packet put ${putPacket.status}`);
+      }
       return {
         remoteId,
         ...(publicRoot ? { url: publicUrl(publicRoot, remoteId) } : {}),

@@ -60,6 +60,7 @@ import { createPostgresBrandPageStore } from '../brand-pages/store.ts';
 import { createPostgresBrandEditStore } from '../brand/edit-store.ts';
 import { createPostgresRenderApiStore } from '../render-api/store.ts';
 import { createPostgresUploadStore } from '../uploads/postgres.ts';
+import { createPostgresCampaignAndTriggerStore } from '../campaigns/store.ts';
 import {
   COMMENT_NOTICE_COUNT_MAX, SESSION_REVISION_LIMIT, UNRECORDED_CALLBACK_ATTEMPT, commentNoticeId, effectiveGroups, noticeKeepCount, noticeListLimit, validateProjectTransferMetadataLimits,
   type ProjectTransferMetadata,
@@ -312,6 +313,11 @@ function deliveryFromRow(r: Record<string, unknown>): DeliveryRecord {
     createdAt: new Date(r.created_at as string).toISOString(),
     updatedAt: new Date(r.updated_at as string).toISOString(),
     ...(r.delivered_at ? { deliveredAt: new Date(r.delivered_at as string).toISOString() } : {}),
+    ...(r.deliver_not_before ? { deliverNotBefore: new Date(r.deliver_not_before as string).toISOString() } : {}),
+    ...(r.packet_blob_key ? { packetBlobKey: r.packet_blob_key as string } : {}),
+    ...(r.packet_sha256 ? { packetSha256: r.packet_sha256 as string } : {}),
+    ...(r.campaign_id ? { campaignId: r.campaign_id as string } : {}),
+    ...(r.edition_id ? { editionId: r.edition_id as string } : {}),
   };
 }
 
@@ -733,6 +739,7 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
     ...createPostgresBrandPageStore(pool),
     ...createPostgresBrandEditStore(pool),
     ...createPostgresUploadStore(pool),
+    ...createPostgresCampaignAndTriggerStore(pool),
     ...createPostgresOidcLogout(pool),
     ...createPostgresPasskeys(pool),
     ...createPostgresSubjects(pool, () => roleGroups),
@@ -1608,8 +1615,9 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
            id, principal, destination_id, destination_version, name, format,
            content_type, size, sha256, request_hash, source_ref, source_job_id, state, attempt,
            approval_id, idempotency_key, remote_id, url, delivered_sha256, transformation,
-           error, created_at, updated_at, delivered_at, project_source, provider_progress, source_render_id)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+           error, created_at, updated_at, delivered_at, project_source, provider_progress, source_render_id,
+           deliver_not_before, packet_blob_key, packet_sha256, campaign_id, edition_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
          on conflict (id) do update set
            provider_progress=excluded.provider_progress,
            state=excluded.state, attempt=excluded.attempt, remote_id=excluded.remote_id,
@@ -1626,15 +1634,49 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
           delivery.projectSource ? JSON.stringify(delivery.projectSource) : null,
           delivery.providerProgress ? JSON.stringify(delivery.providerProgress) : null,
           delivery.sourceRenderId ?? null,
+          delivery.deliverNotBefore ?? null,
+          delivery.packetBlobKey ?? null,
+          delivery.packetSha256 ?? null,
+          delivery.campaignId ?? null,
+          delivery.editionId ?? null,
         ],
       );
     },
-    async claimDelivery(delivery) {
-      const { rows } = await pool.query(`update deliveries set state='delivering', attempt=attempt+1,
-        error=null, updated_at=now() where id=$1 and principal=$2 and state=$3 and attempt=$4
-        and state in ('queued','failed','awaiting-approval') returning *`,
-        [delivery.id, delivery.principal, delivery.state, delivery.attempt]);
+    async claimDelivery(deliveryOrId, now) {
+      const atIso = now ?? new Date().toISOString();
+      if (typeof deliveryOrId === 'string') {
+        const { rows } = await pool.query(
+          `update deliveries set state='delivering', attempt=attempt+1, error=null, updated_at=$2::timestamptz
+           where id=$1 and state='queued' and (deliver_not_before is null or deliver_not_before <= $2::timestamptz)
+           returning *`,
+          [deliveryOrId, atIso],
+        );
+        return rows[0] ? deliveryFromRow(rows[0]) : null;
+      }
+      const { rows } = await pool.query(
+        `update deliveries set state='delivering', attempt=attempt+1, error=null, updated_at=$5::timestamptz
+         where id=$1 and principal=$2 and state=$3 and attempt=$4
+         and state in ('queued','failed','awaiting-approval')
+         and (deliver_not_before is null or deliver_not_before <= $5::timestamptz)
+         returning *`,
+        [deliveryOrId.id, deliveryOrId.principal, deliveryOrId.state, deliveryOrId.attempt, atIso],
+      );
       return rows[0] ? deliveryFromRow(rows[0]) : null;
+    },
+    async listDueDeliveries(now, limit) {
+      const { rows } = await pool.query(
+        `select * from deliveries
+         where state='queued' and (deliver_not_before is null or deliver_not_before <= $1::timestamptz)
+         order by coalesce(deliver_not_before, created_at) asc, id asc limit $2`,
+        [now, Math.max(0, limit)],
+      );
+      return rows.map(deliveryFromRow);
+    },
+    async listCampaignDeliveries(campaignId, principal) {
+      const { rows } = principal === undefined
+        ? await pool.query('select * from deliveries where campaign_id=$1 order by created_at desc, id desc', [campaignId])
+        : await pool.query('select * from deliveries where campaign_id=$1 and principal=$2 order by created_at desc, id desc', [campaignId, principal]);
+      return rows.map(deliveryFromRow);
     },
     async getDelivery(id, principal) {
       const { rows } = await pool.query('select * from deliveries where id=$1 and principal=$2', [id, principal]);

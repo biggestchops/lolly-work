@@ -17,6 +17,7 @@ import { buildApp } from './api/app.ts';
 import type { EdgePurgeOutbox } from './edge/outbox.ts';
 import type { UpdateChecker } from './updates/checker.ts';
 import { parseBackgroundPollMs, parseRenderConcurrency, type RenderRunner } from './renders/runner.ts';
+import { startDeliveryScheduler, type DeliveryScheduler } from './delivery/scheduler.ts';
 import { createCollabGateway } from './collab/gateway.ts';
 import { createNearbyRegistry } from './collab/nearby.ts';
 import { createSiemForwarder } from './observability/siem.ts';
@@ -234,6 +235,7 @@ const renderConcurrency = parseRenderConcurrency(process.env.LW_RENDER_CONCURREN
 if (renderConcurrency !== undefined) console.log(`[lolly-work] durable render concurrency ${renderConcurrency}`);
 if (config.render.worker.dispatch === 'pull') console.log('[lolly-work] render worker dispatch: pull (workers lease jobs over /api/internal/render/lease)');
 let renderRunner: RenderRunner | undefined;
+let deliveryScheduler: DeliveryScheduler | undefined;
 let edgeOutbox: EdgePurgeOutbox | undefined;
 let updateChecker: UpdateChecker | undefined;
 const app = buildApp({ config, store, secrets, blobs, otel, listCollabRooms: () => collab.snapshot(), projectPresence: id => collab.projectPresence(id), nearby, agentRooms: collab.agents,
@@ -243,6 +245,7 @@ const app = buildApp({ config, store, secrets, blobs, otel, listCollabRooms: () 
   versionRooms: collab.versions,
   collabSocketTicket: (cookie, id) => collab.issueSocketTicket(cookie, id),
   onRenderRunner: (runner) => { renderRunner = runner; },
+  onDeliveryScheduler: (scheduler) => { deliveryScheduler = scheduler; },
   onEdgeOutbox: (outbox) => { edgeOutbox = outbox; },
   onUpdateChecker: (checker) => { updateChecker = checker; },
   workVersion,
@@ -252,6 +255,18 @@ const app = buildApp({ config, store, secrets, blobs, otel, listCollabRooms: () 
 // Poll persisted requests at boot as well as after submission. Other replicas
 // may run the same loop: the store owns claims and fencing.
 renderRunner?.start();
+if (deliveryScheduler && backgroundPollMs !== 0) {
+  void deliveryScheduler.tick().catch((err: Error) => console.error(`[lolly-work] scheduled delivery sweep failed: ${err.message}`));
+  if (backgroundPollMs === undefined) {
+    const fallbackScheduler = startDeliveryScheduler({
+      store,
+      runDelivery: async () => { await deliveryScheduler!.tick(); return {} as never; },
+      intervalMs: 5_000,
+    });
+    const prevStop = deliveryScheduler.stop;
+    deliveryScheduler = { tick: deliveryScheduler.tick, stop: () => { prevStop(); fallbackScheduler.stop(); } };
+  }
+}
 // The release check (updates/checker.ts): the published chart index, once a day
 // with jitter, first a few minutes after boot. Off with updates.check false.
 if (updateChecker?.settings.check) {
@@ -415,6 +430,7 @@ const shutdown = async (signal: string): Promise<void> => {
   console.log(`[lolly-work] ${signal} — draining ${collab.rooms()} live collab room(s)`);
   server.close(); // stop accepting; in-flight requests finish
   edgeOutbox?.stop(); // queued purges stay in the outbox for the next process
+  deliveryScheduler?.stop();
   updateChecker?.stop();
   // Save live rooms while render resources drain, including uninterruptible work.
   await Promise.all([renderRunner?.stop(), (async () => {

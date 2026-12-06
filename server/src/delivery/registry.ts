@@ -4,6 +4,8 @@ import { createWebdavDeliveryProvider, type WebdavDeliveryOptions } from './webd
 import { createHttpsDeliveryProvider, type HttpsDeliveryOptions } from './https.ts';
 import { createBrandfolderDeliveryProvider, type BrandfolderDeliveryOptions } from './brandfolder.ts';
 import { createCloudinaryDeliveryProvider, type CloudinaryDeliveryOptions } from './cloudinary.ts';
+import { createOptimizelyCmpDeliveryProvider, type OptimizelyCmpDeliveryOptions } from './optimizely-cmp.ts';
+import { createGitPrDeliveryProvider, type GitPrDeliveryOptions } from './git-pr.ts';
 import type { ConfigDeliveryDestination, DeliveryProvider } from './types.ts';
 
 export function createDeliveryProvider(
@@ -16,6 +18,10 @@ export function createDeliveryProvider(
       return createBrandfolderDeliveryProvider(destination.options as unknown as BrandfolderDeliveryOptions, secret, fetchImpl);
     case 'cloudinary':
       return createCloudinaryDeliveryProvider(destination.options as unknown as CloudinaryDeliveryOptions, secret, fetchImpl);
+    case 'optimizely-cmp':
+      return createOptimizelyCmpDeliveryProvider(destination.options as unknown as OptimizelyCmpDeliveryOptions, secret, fetchImpl);
+    case 'git-pr':
+      return createGitPrDeliveryProvider(destination.options as unknown as GitPrDeliveryOptions, secret, fetchImpl);
     case 's3':
       return createS3DeliveryProvider(destination.options as unknown as S3DeliveryOptions, secret, fetchImpl);
     case 'webdav':
