@@ -27,8 +27,8 @@ function renderBundle(dir: string): Map<string, Buffer> {
   const distDir = join(dir, 'dist');
   const outputs = new Map<string, Buffer>();
   const js = esbuild.buildSync({
-    // Paths are given from the console directory, so chunk names do not change
-    // with where the directory sits (a packaged copy must check the same).
+    // Paths are given from the console directory, so chunk names are the same
+    // in the repository and in a packaged copy, which runs this check too.
     absWorkingDir: resolve(dir),
     entryPoints: ['app.js'],
     bundle: true,
