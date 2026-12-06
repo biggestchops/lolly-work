@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { createRequire } from 'node:module';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
+import { brotliCompressSync, brotliDecompressSync, constants, gunzipSync, gzipSync } from 'node:zlib';
 import { consoleAssetPlan as planOf } from '../server/src/lib/console-revision.ts';
 
 export const CONSOLE_DIR = fileURLToPath(new URL('../console/', import.meta.url));
@@ -86,8 +86,12 @@ export function checkConsoleAssets(dir = CONSOLE_DIR): string {
     if (actualNames.join('|') !== expectedNames.join('|')) {
       throw new Error('Console dist bundle is stale; run pnpm console:build and commit console/dist');
     }
+    // A compressed copy is compared by what it expands to: zlib's output for
+    // the same input and level differs between processor architectures.
+    const expand = (name: string, bytes: Buffer): Buffer =>
+      name.endsWith('.gz') ? gunzipSync(bytes) : name.endsWith('.br') ? brotliDecompressSync(bytes) : bytes;
     for (const [name, content] of expected) {
-      if (!readFileSync(join(dir, 'dist', name)).equals(content)) {
+      if (!expand(name, readFileSync(join(dir, 'dist', name))).equals(expand(name, content))) {
         throw new Error(`Console dist bundle is stale (${name}); run pnpm console:build and commit console/dist`);
       }
     }

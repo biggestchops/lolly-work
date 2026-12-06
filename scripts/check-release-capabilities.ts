@@ -56,12 +56,12 @@ try {
   assert.equal(html, consoleAssetPlan().html, 'served HTML must match the generated console entry');
   const unchanged = await fetch(base + '/admin/', { headers: { 'if-none-match': pageTag! } });
   assert.equal(unchanged.status, 304, 'a repeat load of the console page must revalidate to 304');
-  const stylesheet = /<link\b[^>]*\bhref="(\/admin\/styles\.css\?v=[a-f0-9]{64})"/.exec(html);
+  const stylesheet = /<link\b[^>]*\bhref="(\/admin\/dist\/styles\.css\?v=[a-f0-9]{64})"/.exec(html);
   assert.ok(stylesheet, 'shipped HTML must select the current stylesheet');
   const css = await fetch(base + stylesheet[1]);
   assert.equal(css.status, 200);
   assert.equal(css.headers.get('cache-control'), CONSOLE_ENTRY, 'the revision-named stylesheet must be immutable');
-  assert.equal(await css.text(), await readFile(join(CONSOLE_DIR, 'styles.css'), 'utf8'));
+  assert.equal(await css.text(), await readFile(join(CONSOLE_DIR, 'dist', 'styles.css'), 'utf8'));
   const stable = await fetch(base + '/admin/theme.css');
   assert.equal(stable.status, 200);
   assert.equal(stable.headers.get('cache-control'), CONSOLE_FILE, 'a console file without a revision must revalidate');

@@ -716,6 +716,5 @@
       "sha256": "60ab09d2e5100b40bcb3ae77f5e5032f28d5047ef15f794f51f480b6c83c7f91",
       "source": "docs/work/wasm-deployment.md"
     }
-  },
-  "lolly": "97c962cbefa902c18c6c1265329005cc268d396e"
+  }
 }
