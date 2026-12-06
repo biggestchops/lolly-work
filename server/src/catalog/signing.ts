@@ -29,7 +29,7 @@
  * source. The key material is never logged or echoed in an error message.
  */
 import { createHash, createPrivateKey, webcrypto } from 'node:crypto';
-import { readdir, readFile, stat, realpath } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat, realpath } from 'node:fs/promises';
 import { verifyToolCoding, type ToolIdentity } from './tool-codings.ts';
 import { join, resolve } from 'node:path';
 import { canonicalJson } from '../lib/crypto.ts';
@@ -275,8 +275,18 @@ export async function completeToolFileDigests(packDir: string): Promise<Record<s
     if (/^[a-z0-9-]+$/i.test(id) && await safeFile(root, `${id}/tool.json`)) await visit(id);
   }
   for (const path of codings) {
-    const identity = identities.get(path.slice(0, -3));
-    if (!identity) throw new Error('Tool transport sibling has no identity');
+    const plain = path.slice(0, -3), identity = identities.get(plain);
+    if (!identity) {
+      // A tool may author a compressed file with no plain form (Street Map's road
+      // clips). With nothing at all at the plain path, the file is signed under its
+      // own name, so the catalog signature still has to name it. A coding of a
+      // coding, or a plain path that exists and was not accepted, is refused.
+      if (/\.(gz|br)$/.test(plain) || await lstat(join(root, plain)).then(() => true, () => false)) {
+        throw new Error('Tool transport sibling has no identity');
+      }
+      files[path] = sha256(await readFile(join(root, path)));
+      continue;
+    }
     await verifyToolCoding(root, path, identity);
   }
   return files;

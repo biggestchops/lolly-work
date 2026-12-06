@@ -134,7 +134,10 @@ test('malformed, truncated, wrong identity, trailing bytes and expansion are ref
 test('orphan, nested and symbolic coding paths cannot disappear from signature closure', async t => {
   const { root, content } = await fixture(t);
   const target = join(root, 'tools/probe/orphan.gz');
-  await writeFile(target, gzipSync(content)); await assert.rejects(completeToolFileDigests(root)); await rm(target);
+  // With no plain file beside it, a compressed file is one the tool authored: it is
+  // signed under its own name, so a signature that does not name it cannot verify.
+  await writeFile(target, gzipSync(content));
+  assert.equal((await completeToolFileDigests(root))['probe/orphan.gz'], hash(gzipSync(content))); await rm(target);
   const nested = join(root, 'tools/probe/template.html.gz.br');
   await writeFile(nested, brotliCompressSync(gzipSync(content))); await assert.rejects(completeToolFileDigests(root)); await rm(nested);
   const coding = join(root, 'tools/probe/template.html.gz'), identity = join(root, 'tools/probe/template.html');
