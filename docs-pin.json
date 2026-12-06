@@ -1,7 +1,7 @@
 {
   "version": 1,
   "repository": "https://github.com/lolly-tools/lolly",
-  "commit": "d454c943260eba17d0c9b3e1b9346ccbec824429",
+  "commit": "b0433684374b04af6cd697bdf378e0e91509bb59",
   "manifestSha256": "5e4cbbd29832cce8230762b7b3fb57179308b4def822e89adf2db740a5739c70",
   "files": {
     "account-lifecycle.md": {
@@ -81,7 +81,7 @@
       "source": "docs/manifest.json"
     },
     "document-agents.md": {
-      "sha256": "c31e3671c29017d143a6f3cf269e90ac4053dea31f3c8950e4f613aa235a151e",
+      "sha256": "9a82aef36cbf13fac0c877ec08ad65fd4bc796826a5093fc46acddf0882ea2b3",
       "source": "docs/work/document-agents.md"
     },
     "edge-cdn.md": {

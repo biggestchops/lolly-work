@@ -111,7 +111,35 @@
                       "type": "boolean"
                     }
                   }
+                },
+                "guest": {
+                  "enum": [
+                    "mark",
+                    "name",
+                    "short",
+                    "colour.primary",
+                    "colour.secondary"
+                  ]
                 }
+              }
+            }
+          },
+          "guest": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "surface": {
+                "enum": [
+                  "light",
+                  "dark",
+                  "square",
+                  "mono"
+                ]
               }
             }
           },
@@ -703,6 +731,54 @@
           "additionalProperties": {
             "type": "string",
             "minLength": 1
+          }
+        }
+      }
+    },
+    "responsive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "minType",
+        "serves"
+      ],
+      "properties": {
+        "reference": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 16384
+          }
+        },
+        "minType": {
+          "type": "string",
+          "pattern": "^(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*(px|pt|pc|mm|cm|in)$"
+        },
+        "serves": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "aspect",
+            "shortSide"
+          ],
+          "properties": {
+            "aspect": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "shortSide": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
           }
         }
       }

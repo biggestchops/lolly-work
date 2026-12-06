@@ -28,14 +28,23 @@ import { aliasPath, createTokenSet } from './tokens.ts';
 import { TOKEN_EXT } from './token-ext.ts';
 import { parseColor, parseColorToSrgb8 } from './css-color.ts';
 import { stripAssetModifiers } from './photo-treatment.ts';
+import { AUTO_ASSET_MEMBER, parseMemberAssetId } from './asset-modifiers.ts';
+import { brandRelationsOf, checkMemberRules, checkRelationMarkGrounds, findBrandMember, findBrandRelation, groundMatchesAllowed, readMember } from './brand-members.ts';
 import { AUTO_ASSET_THEME, parseThemedAssetId } from './icon-theme.ts';
-import { buildSurfaceVariantTable, pickSurfaceVariant, surfaceColourResolver, surfaceUnderDesignLayer, type SurfaceVariantTableV1 } from './surface-variant.ts';
+import { buildSurfaceVariantTable, designModeOf, groundUnderDesignLayer, logoRuleInMode, logoSurfaceLists, pickSurfaceVariant, surfaceColourResolver, type SurfaceVariantTableV1 } from './surface-variant.ts';
 import { parseDesignText } from './design-text.ts';
 import { designHierarchyIndex } from './design-hierarchy.ts';
+import { TOOL_TABLE_RULE_KIND, toolTableParameters } from './brand-system.ts';
+import { readCommunication } from './communication-state.ts';
+import {
+  companionParameters, elementLimitParameters, hasLinkLikeText, hasPhoneLikeText, isFieldFilled, isQrLayer,
+  markUseParameters, normaliseRequiredLine, requiredLineMessage, requiredLineParameters, requiredLineText,
+} from './communication-rules.ts';
 
 /** The layer-level rule kinds this module checks. */
 export const DESIGN_HOUSE_RULE_KINDS = [
   'text-weight', 'text-align', 'text-case', 'color-pairing', 'stroke-on-rounded', 'dash-reserved', 'logo-surface',
+  'required-line', 'mark-use', 'companion', 'element-limit',
 ] as const;
 export type DesignHouseRuleKind = (typeof DESIGN_HOUSE_RULE_KINDS)[number];
 
@@ -54,6 +63,18 @@ export interface HouseRuleFinding {
 }
 
 export interface DesignHouseRuleOpts {
+  /** The piece's stated communication kind. Absent: communication rules do not apply. */
+  communication?: string | null;
+  /** Named field values for companion rules; absent means no named fields were declared. */
+  fields?: Record<string, unknown> | null;
+  /** The piece's stated brand member (plan 391). Absent: member rules do not apply. */
+  member?: string | null;
+  /** Caller-supplied ISO date (YYYY-MM-DD) for evaluating member since/until windows. */
+  asOf?: string;
+  /** Geometry is CSS pixels; physical document sizes read the minimum in points. */
+  documentUnit?: string;
+  /** Measured text facts from the shell, indexed by layer id. */
+  textMeasurements?: ReadonlyMap<string, { size: number; clipped: boolean }>;
   /** The token theme the document is composed in, for alias colours. */
   theme?: string;
   /** A choice per token group, for a document composed in one colourway and mode. */
@@ -340,6 +361,10 @@ export function checkDesignHouseRules(boxes: unknown, rules: BrandRuleV1[], doc:
   for (const rule of Array.isArray(rules) ? rules : []) {
     if (!record(rule) || typeof rule.id !== 'string') continue;
     if (rule.scope?.tools && !rule.scope.tools.includes('design')) continue;
+    if (rule.kind === TOOL_TABLE_RULE_KIND) {
+      if (!toolTableParameters(rule.parameters)) unknown.push(rule.id);
+      continue;
+    }
     if (!(DESIGN_HOUSE_RULE_KINDS as readonly string[]).includes(rule.kind)) { unknown.push(rule.id); continue; }
     const p = record(rule.parameters) ? rule.parameters : {};
     const requirement = rule.requirement === 'required' ? 'required' : 'advisory';
@@ -349,7 +374,7 @@ export function checkDesignHouseRules(boxes: unknown, rules: BrandRuleV1[], doc:
         ruleId: rule.id, kind: rule.kind, layerId: String(row.id),
         ...(artboardId && artboardId !== row.id ? { artboardId } : {}),
         ...(field ? { field } : {}), ...(value !== undefined ? { value } : {}), ...(expected !== undefined ? { expected } : {}),
-        message: `${rule.label}. ${detail}`, requirement,
+        message: detail ? `${rule.label}. ${detail}` : `${rule.label.replace(/[.]$/, '')}.`, requirement,
       });
     };
     const exemptRoles = strings(p.exemptRoles);
@@ -365,7 +390,158 @@ export function checkDesignHouseRules(boxes: unknown, rules: BrandRuleV1[], doc:
       return true;
     };
 
-    if (rule.kind === 'text-weight') {
+    if (rule.kind === 'companion' || rule.kind === 'element-limit') {
+      const communication = readCommunication(opts.communication);
+      if (!communication) continue;
+      if (rule.kind === 'companion') {
+        const params = companionParameters(p);
+        if (!params) { unknown.push(rule.id); continue; }
+        if (!params.communications.includes(communication)) continue;
+        if (!record(opts.fields)) { unknown.push(rule.id); continue; }
+        checked++;
+        if (!isFieldFilled(opts.fields[params.if])) continue;
+        for (const needed of params.needs ?? []) {
+          if (!isFieldFilled(opts.fields[needed])) {
+            findings.push({
+              ruleId: rule.id, kind: rule.kind, layerId: '', field: needed, value: '', expected: needed,
+              message: `${rule.label.replace(/[.]$/, '')}. Field "${needed}" is required when "${params.if}" is filled.`,
+              requirement,
+            });
+          }
+        }
+        const boards: Row[] = layout.frames.size ? [...layout.frames.values()].filter(frame => !layout.hidden(frame)) : [{ id: '', kind: 'frame' }];
+        for (const lineId of params.lines ?? []) {
+          for (const frame of boards) {
+            const present = texts.some(({ row }) => row.line === lineId && (artboardOf(row) ?? '') === frame.id && num(row.opacity, 1) > 0);
+            if (!present) {
+              findings.push({
+                ruleId: rule.id, kind: rule.kind, layerId: String(frame.id),
+                ...(frame.id ? { artboardId: String(frame.id) } : {}), field: 'line', expected: lineId,
+                message: `${rule.label.replace(/[.]$/, '')}. Line "${lineId}" is required when "${params.if}" is filled.`,
+                requirement,
+              });
+            }
+          }
+        }
+        continue;
+      }
+      const params = elementLimitParameters(p);
+      if (!params) { unknown.push(rule.id); continue; }
+      if (!params.communications.includes(communication)) continue;
+      checked++;
+      for (const { row } of layers) {
+        const plain = row.kind === 'image' ? '' : row.plainText === true || row.plainText === 'true' ? textOf(row)
+          : parseDesignText(textOf(row)).map(line => line.runs.map(run => run.text).join('')).join('\n');
+        if (params.never.includes('link') && (hasLinkLikeText(plain) || (typeof row.href === 'string' && row.href.trim().length > 0) || (typeof row.url === 'string' && row.url.trim().length > 0))) {
+          add(row, 'text', 'link', '', 'Remove links from this kind of communication.');
+        }
+        if (params.never.includes('phone') && hasPhoneLikeText(plain)) {
+          add(row, 'text', 'phone', '', 'Remove phone numbers from this kind of communication.');
+        }
+        if (params.never.includes('qr')) {
+          const raw = valueText(row.image) || (record(row.image) && typeof row.image.id === 'string' ? row.image.id : '');
+          const resolved = aliasPath(raw) ? layout.tokens.resolve(aliasPath(raw)!) : raw;
+          if (isQrLayer(row, typeof resolved === 'string' ? stripAssetModifiers(resolved) : '')) {
+            add(row, row.image ? 'image' : 'kind', 'qr', '', 'Remove QR codes from this kind of communication.');
+          }
+        }
+      }
+      continue;
+    }
+
+    if (rule.kind === 'required-line' || rule.kind === 'mark-use') {
+      const communication = readCommunication(opts.communication);
+      const wildcardRelationRule = rule.kind === 'required-line'
+        && Array.isArray(p.communications) && p.communications.includes('*')
+        && typeof p.relation === 'string';
+      if (!communication && !wildcardRelationRule) continue;
+      if (rule.kind === 'mark-use') {
+        const params = markUseParameters(p);
+        if (!params) { unknown.push(rule.id); continue; }
+        checked++;
+        if (communication && params.only.includes(communication)) continue;
+        for (const { row } of layers) {
+          const raw = valueText(row.image) || (record(row.image) && typeof row.image.id === 'string' ? row.image.id : '');
+          const resolved = aliasPath(raw) ? layout.tokens.resolve(aliasPath(raw)!) : raw;
+          if (typeof resolved !== 'string') continue;
+          const id = stripAssetModifiers(resolved);
+          if (params.marks.some(pattern => matches(pattern, id))) add(row, 'image', id, params.only.join(', '), '');
+        }
+        continue;
+      }
+      const params = requiredLineParameters(p);
+      if (!params) { unknown.push(rule.id); continue; }
+      const commMatches = params.communications.includes('*') || (!!communication && params.communications.includes(communication));
+      if (!commMatches) continue;
+      const lineKey = params.line ?? params.relation ?? '';
+      const peers = rules.filter(candidate => {
+        if (candidate.kind !== 'required-line') return false;
+        const cp = requiredLineParameters(candidate.parameters);
+        return !!cp && (cp.communications.includes('*') || (!!communication && cp.communications.includes(communication)));
+      });
+      if (peers.length > 16 || (params.line && peers.filter(candidate => candidate.parameters.line === params.line).length > 1)) {
+        unknown.push(rule.id); continue;
+      }
+      const rel = params.markRequired && params.relation ? findBrandRelation(doc, params.relation) : null;
+      if (params.markRequired && !rel?.marks?.length) {
+        unknown.push(rule.id); continue;
+      }
+      checked++;
+      const frames = [...layout.frames.values()].filter(frame => !layout.hidden(frame));
+      const boards: Row[] = layout.frames.size ? frames : [{ id: '', kind: 'frame' }];
+      const relationMarkIds = rel ? new Set((rel.marks ?? []).map(m => stripAssetModifiers(m.asset.trim())).filter(Boolean)) : null;
+      for (const frame of boards) {
+        const candidates = texts.filter(({ row }) => (!params.line || row.line === params.line) && (artboardOf(row) ?? '') === frame.id);
+        let fits = false;
+        let unread = false;
+        for (const { row } of candidates) {
+          const expected = requiredLineText(params.text, row.lineFields);
+          if (expected === null) { unread = true; continue; }
+          const drawn = row.plainText === true || row.plainText === 'true' ? textOf(row)
+            : parseDesignText(textOf(row)).map(line => line.runs.map(run => run.text).join('')).join('\n');
+          if (normaliseRequiredLine(drawn) !== expected || num(row.opacity, 1) <= 0) continue;
+          if (params.minSize) {
+            const measure = opts.textMeasurements?.get(String(row.id));
+            if (opts.textMeasurements && !measure) { unread = true; continue; }
+            const size = measure?.size ?? Math.max(1, Math.round(num(row.fontSize, 48)));
+            const physical = ['mm', 'cm', 'in', 'pt'].includes(opts.documentUnit ?? 'px');
+            if ((physical ? size * 72 / 96 < params.minSize.pt : size < params.minSize.px) || measure?.clipped) continue;
+          }
+          const x = Math.round(num(row.x, 0)), y = Math.round(num(row.y, 0)), w = Math.round(num(row.w, 0)), h = Math.round(num(row.h, 0));
+          if (w <= 0 || h <= 0 || frame.id && (x < Math.round(num(frame.x, 0)) || y < Math.round(num(frame.y, 0))
+            || x + w > Math.round(num(frame.x, 0)) + Math.round(num(frame.w, 0)) || y + h > Math.round(num(frame.y, 0)) + Math.round(num(frame.h, 0)))) continue;
+          fits = true;
+          break;
+        }
+        if (!fits) {
+          if (unread) { if (!unknown.includes(rule.id)) unknown.push(rule.id); }
+          else findings.push({ ruleId: rule.id, kind: rule.kind, layerId: String(frame.id),
+            ...(frame.id ? { artboardId: String(frame.id), value: `${num(frame.w, 0)}x${num(frame.h, 0)} CSS px` } : {}), field: 'line', expected: lineKey,
+            message: requiredLineMessage(rule), requirement: 'required' });
+        }
+        if (relationMarkIds && rel) {
+          const hasMark = layers.some(({ row }) => {
+            if ((artboardOf(row) ?? '') !== frame.id || num(row.opacity, 1) <= 0) return false;
+            const raw = valueText(row.image) || (record(row.image) && typeof row.image.id === 'string' ? row.image.id : '');
+            if (!raw) return false;
+            const resolved = aliasPath(raw) ? layout.tokens.resolve(aliasPath(raw)!) : raw;
+            return typeof resolved === 'string' && relationMarkIds.has(stripAssetModifiers(resolved));
+          });
+          if (!hasMark) {
+            findings.push({
+              ruleId: rule.id,
+              kind: rule.kind,
+              layerId: String(frame.id),
+              ...(frame.id ? { artboardId: String(frame.id) } : {}),
+              field: 'mark',
+              expected: [...relationMarkIds].join(', '),
+              message: `${rule.label.replace(/[.]$/, '')}. Missing ${rel.label} mark.`,
+              requirement,
+            });
+          }
+        }
+      }
+    } else if (rule.kind === 'text-weight') {
       const allowed = strings(p.weights).map(String);
       if (!allowed.length) { unknown.push(rule.id); continue; }
       checked++;
@@ -482,11 +658,20 @@ export function checkDesignHouseRules(boxes: unknown, rules: BrandRuleV1[], doc:
         add(row, 'strokeDash', style, 'solid', `A ${style} border is reserved for ${meaning}.`);
       }
     } else if (rule.kind === 'logo-surface') {
+      // A rule scoped to other looks is not this piece's (plan 381).
+      if (!logoRuleInMode(rule, designModeOf(doc, { theme: opts.theme, ...(opts.selection ? { selection: opts.selection } : {}) }))) continue;
       const fromCatalog = (names: string[]): string[] => names.map((n) => catalogLogos[n]).filter((v): v is string => typeof v === 'string');
-      const light = strings(p.light).length ? strings(p.light) : fromCatalog(['onLight', 'monoOnLight']);
-      const dark = strings(p.dark).length ? strings(p.dark) : fromCatalog(['onDark', 'monoOnDark']);
-      const photo = strings(p.photo).length ? strings(p.photo) : dark;
-      const all = new Set([...light, ...dark, ...photo]);
+      // `{asset.logo.*}` entries read in this theme, so a colourway's own marks answer (plan 381).
+      const lists = logoSurfaceLists(p, layout.tokens);
+      const light = lists.light.length ? lists.light : fromCatalog(['onLight', 'monoOnLight']);
+      const dark = lists.dark.length ? lists.dark : fromCatalog(['onDark', 'monoOnDark']);
+      const photo = lists.photo.length ? lists.photo : dark;
+      const keptOff = (id: string, ground: { surface: 'light' | 'dark' | 'photo'; colour: string | null }): boolean => {
+        if (ground.colour && lists.never.some((n) => n.id === id && n.on.includes(ground.colour!))) return true;
+        const restricted = lists.grounds.find((g) => g.id === id);
+        return !!restricted && !groundMatchesAllowed(ground, restricted.on);
+      };
+      const all = new Set([...light, ...dark, ...photo, ...lists.grounds.map((g) => g.id)]);
       if (!all.size) { unknown.push(rule.id); continue; }
       checked++;
       // The surface is the one the runtime's surface-aware pick reads (plan 291 W4),
@@ -507,24 +692,63 @@ export function checkDesignHouseRules(boxes: unknown, rules: BrandRuleV1[], doc:
         if (typeof resolved !== 'string') continue;
         let id = stripAssetModifiers(resolved);
         if (!all.has(id)) continue;
-        const kind = surfaceUnderDesignLayer(layout.rows, index, opts.background !== undefined ? { background: opts.background } : {}, readColour);
-        if (!kind) continue;
-        if (parseThemedAssetId(resolved).theme === AUTO_ASSET_THEME) {
+        const ground = groundUnderDesignLayer(layout.rows, index, opts.background !== undefined ? { background: opts.background } : {}, readColour);
+        if (!ground) continue;
+        const kind = ground.surface;
+        if (parseThemedAssetId(resolved).theme === AUTO_ASSET_THEME || parseMemberAssetId(resolved).member === AUTO_ASSET_MEMBER) {
+          const memberMarks = opts.member ? findBrandMember(doc, opts.member)?.marks ?? null : null;
           table ??= buildSurfaceVariantTable({
             tokens: layout.tokens, rules: [rule],
             ...(record(opts.catalog) ? { iconThemes: opts.catalog.iconThemes } : {}),
             logos: catalogLogos as Record<string, string>,
+            ...(memberMarks ? { memberMarks } : {}),
           });
-          const pick = pickSurfaceVariant(resolved, kind, table);
+          const pick = pickSurfaceVariant(resolved, kind, table, ground.colour);
           if (pick) id = stripAssetModifiers(pick);
         }
-        const allowed = kind === 'photo' ? photo : kind === 'dark' ? dark : light;
-        if (allowed.length && !allowed.includes(id)) {
+        const listed = kind === 'photo' ? photo : kind === 'dark' ? dark : light;
+        const restricted = lists.grounds.find((g) => g.id === id);
+        if (restricted && !groundMatchesAllowed(ground, restricted.on)) {
+          const fallbackChoices = listed.filter((other) => !keptOff(other, ground));
+          const choices = [...new Set(fallbackChoices.map(logoName))];
+          const groundDesc = kind === 'photo' ? 'a photograph' : ground.colour ? `${ground.colour} (${kind})` : `a ${kind} surface`;
+          add(
+            row,
+            'image',
+            id,
+            fallbackChoices.length ? list(fallbackChoices) : list(restricted.on),
+            `The logo ${logoName(id)} sits on ${groundDesc}, outside its allowed grounds (${list(restricted.on)}).${choices.length ? ` Use ${orList(choices)}.` : ''}`,
+          );
+          continue;
+        }
+        // A mark the rule keeps off this ground is not allowed on that surface, and the others are offered.
+        const allowed = listed.filter((other) => !keptOff(other, ground));
+        if (listed.length && allowed.length && !allowed.includes(id)) {
           const choices = [...new Set(allowed.map(logoName))];
           add(row, 'image', id, list(allowed), `The logo ${logoName(id)} sits on a ${kind === 'photo' ? 'photograph' : `${kind} surface`}; use ${orList(choices)}.`);
         }
       }
     }
+  }
+  const statedMember = readMember(opts.member);
+  if (statedMember && findBrandMember(doc, statedMember)) {
+    checked++;
+    findings.push(...checkMemberRules(boxes, doc, {
+      member: statedMember,
+      communication: opts.communication,
+      theme: opts.theme,
+      selection: opts.selection,
+      asOf: opts.asOf,
+    }));
+  }
+  const relationsReading = brandRelationsOf(doc);
+  if (relationsReading.state === 'readable' && relationsReading.relations.length > 0) {
+    checked++;
+    findings.push(...checkRelationMarkGrounds(boxes, doc, {
+      theme: opts.theme,
+      selection: opts.selection,
+      background: opts.background,
+    }));
   }
   return { findings, checked, unknown };
 }
