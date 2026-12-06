@@ -1,22 +1,22 @@
 {
-  "generatedFrom": "8f2383f3879f942034137238e7d2b8e7c140edf2",
+  "generatedFrom": "7c3df82e586e799cc93985e6982b3ee46d9e6935",
   "note": "Pin manifest - a consumer verifies vendored content against contentHash. tarballSha256 is informational (gzip is not reproducible).",
   "core": {
     "version": "1.9.0",
     "tarball": "lolly-tools-core-1.9.0.tgz",
-    "tarballSha256": "41a704e6ce2ef502d499ddb9c892ffbd02f15e81a6997cdc9055e3fe8914d5fb",
-    "contentHash": "7b3af6639bac768808bdf45e4d0263d8dc99e4ecfbd995882baaa9535e8ff657"
+    "tarballSha256": "46fa72fcaa26e01a2426d5e86ba4c97a79c137f34125ef9e6252a65aee034c49",
+    "contentHash": "21eb4704960e63dbb8fe11034fa8f703f7efdbb94af8892adeb43262147445b4"
   },
   "engine": {
     "version": "1.406.0",
     "tarball": "lolly-engine-1.406.0.tgz",
-    "tarballSha256": "8cb691e1ac930d809dbc3b66b3b4bb5a2224760b33efd1d0db2423868ca14d8b",
-    "contentHash": "eb56ec693f927d47ed3df470771156ebe5a15db43269c1c071398906caa57ca1"
+    "tarballSha256": "a2d426ef0f324fef6450a5f761c403abb65d39630abe809c4e654facaaccb712",
+    "contentHash": "b9e1b516a2aa4459d898a9dbdab6a70d685c14cd2d91e963abad0807d7092181"
   },
   "schemas": {
     "asset-ref.schema.json": "1e610bd8369b1f4756306709af95bb009aa39981a9776343f92f1c00c51bc3cd",
     "asset.schema.json": "0f26ff82541c35174aea110fe48a3b34e596ca6b36f4c1a1847e440efa5ed5c3",
-    "blocks-wire-order.json": "fa52e933236b6ded09955cd4ad299bd986c658d4b44f69626dca46e16657c1e5",
+    "blocks-wire-order.json": "984ceecfba92f6e0a05bedd808f9906e7ce14103c3d9ec01d1852c4030ab8efc",
     "brand-page-v1.schema.json": "7247afb3c92b529d69755718a44c55d961502ec941371bbc3e42d64f525164ef",
     "brand-system-v1.schema.json": "0e371ce8b755c2828b48c6ba64baeeaaa1678a1518cf12925f5bc08708fbe51c",
     "browser-free-v1.schema.json": "cab49c6093fc5bf530666b31e654552f5c9838a3019510ac64e838692ae3363d",
