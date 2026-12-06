@@ -1275,6 +1275,40 @@ export function registerSocialRoutes(
     { delivery: 'person-private' },
   );
 
+  router.add('POST', '/api/v1/me/thread-reads', async (req, res) => {
+    const user = await requirePerson(req, res);
+    if (!user) return;
+    if (!takeQuota(res, user.id, [quotas.reads, 60])) return;
+    const body = (await readJson(req, JSON_BODY_CONTROL_BYTES)) ?? {};
+    if (!isRecord(body)) return sendError(res, 400, 'INVALID_INPUT', 'A JSON object is required.');
+    const ids = body.threadIds;
+    if (
+      ids !== undefined &&
+      (!Array.isArray(ids) || ids.length > COMMENT_READS_MAX_IDS || !ids.every((id) => commentId(id)))
+    ) {
+      return sendError(res, 400, 'INVALID_INPUT', `threadIds must be a list of at most ${COMMENT_READS_MAX_IDS} ids.`);
+    }
+    if (body.at !== undefined && !isIsoTime(body.at)) {
+      return sendError(res, 400, 'INVALID_INPUT', 'at must be an ISO time.');
+    }
+    const ownThreads = await d.store.listParticipantSocialThreads(`user:${user.id}`);
+    const ownSet = new Set(ownThreads.map((t) => t.id));
+    const targetIds = ids === undefined
+      ? [...ownSet]
+      : [...new Set((ids as string[]).filter((id) => ownSet.has(id)))];
+    const nowMs = Date.now();
+    const readAt = new Date(Math.min(isIsoTime(body.at) ? Date.parse(body.at) : nowMs, nowMs)).toISOString();
+    if (targetIds.length) {
+      await d.store.markSocialThreadsRead(
+        user.id,
+        null,
+        targetIds.map((threadId) => ({ threadId, at: readAt })),
+      );
+      d.presence.gateway()?.refreshInboxBadge(user.id);
+    }
+    sendJson(res, 200, { readAt, count: targetIds.length });
+  });
+
   router.add('POST', '/api/v1/me/threads', async (req, res) => {
     const user = await requirePerson(req, res);
     if (!user) return;
