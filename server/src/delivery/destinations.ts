@@ -62,15 +62,27 @@ export function destinationAvailableTo(
 
 /** Credential references are intentionally absent: even env-var names are not client data. */
 export function destinationDescriptor(destination: ConfigDeliveryDestination, globalMaxBytes: number): DeliveryDestinationDescriptor {
+  const defaultKindMaxBytes = destination.kind === 'bluesky' ? 1_000_000 : globalMaxBytes;
+  const visibility: 'private' | 'public' = destination.kind === 'brandfolder'
+    ? (destination.options.visibility as 'private' | 'public')
+    : destination.kind === 'bluesky'
+      ? 'public'
+      : destination.kind === 'mastodon'
+        ? (destination.options.visibility === 'private' ? 'private' : 'public')
+        : destination.kind === 'linkedin'
+          ? (destination.options.visibility === 'CONNECTIONS' ? 'private' : 'public')
+          : destination.kind === 'discord'
+            ? 'private'
+            : typeof destination.options.publicBaseUrl === 'string'
+              ? 'public'
+              : 'private';
   return {
     id: destination.id,
     kind: destination.kind,
     label: destination.label,
     formats: [...destination.formats],
-    maxBytes: Math.min(globalMaxBytes, destination.maxBytes ?? globalMaxBytes),
-    visibility: destination.kind === 'brandfolder'
-      ? (destination.options.visibility as 'private' | 'public')
-      : typeof destination.options.publicBaseUrl === 'string' ? 'public' : 'private',
+    maxBytes: Math.min(globalMaxBytes, destination.maxBytes ?? defaultKindMaxBytes),
+    visibility,
     ...(destination.projectFiles ? { projectFiles: true as const } : {}),
   };
 }

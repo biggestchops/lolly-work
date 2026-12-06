@@ -39,6 +39,31 @@ export interface CampaignMatrixOverride {
   publishAt?: string;
 }
 
+export const CAMPAIGN_CELL_SCHEDULE_STATUSES = [
+  'planned',
+  'ready',
+  'needs-fix',
+  'in-review',
+  'approved',
+  'scheduled',
+  'published',
+  'expired',
+  'withdrawn',
+] as const;
+
+export type CampaignCellScheduleStatus = (typeof CAMPAIGN_CELL_SCHEDULE_STATUSES)[number];
+
+export interface CampaignCellEditorial {
+  title?: string;
+  postCopy?: string;
+  altText?: string;
+  ctaLabel?: string;
+  utmUrl?: string;
+  hashtags?: string[];
+  firstComment?: string;
+  channel?: string;
+}
+
 export interface CampaignCellSeed {
   key?: string;
   cellKey?: string;
@@ -49,6 +74,13 @@ export interface CampaignCellSeed {
   watermark?: boolean;
   targetAt?: string;
   publishAt?: string;
+  embargoUntil?: string;
+  expiresAt?: string;
+  timezone?: string;
+  scheduleStatus?: CampaignCellScheduleStatus;
+  destinationId?: string;
+  assignee?: string;
+  editorial?: CampaignCellEditorial;
 }
 
 export interface CampaignBindingSpec extends DataBinding {
@@ -131,7 +163,18 @@ export interface CampaignCellRecord {
   reusedFromEditionId?: string;
   targetAt?: string;
   publishAt?: string;
+  editorial?: CampaignCellEditorial;
+  scheduleStatus?: CampaignCellScheduleStatus;
+  embargoUntil?: string;
+  expiresAt?: string;
+  timezone?: string;
+  destinationId?: string;
+  assignee?: string;
+  publishedUrl?: string;
+  publishedAt?: string;
+  lastDeliveryId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type CampaignSliceApprovalState = 'pending' | 'approved' | 'rejected' | 'stale' | 'withdrawn';

@@ -33,7 +33,13 @@ import {
 import type { CmpBriefSnapshot } from './types.ts';
 import { computeCellDependencyHash, formatCellKey, planCellReuse } from './dependency.ts';
 import { diffCampaignEditions } from './diff.ts';
-import { buildReleasePacket, storeReleasePacket } from './packet.ts';
+import {
+  buildReleasePacket,
+  EditorialValidationError,
+  normalizeCellEditorial,
+  storeReleasePacket,
+  validateUtmUrl,
+} from './packet.ts';
 import {
   carryForwardSliceApprovals,
   cellMatchesSelector,
@@ -42,18 +48,21 @@ import {
   matchSliceCells,
   normalizeSliceSelector,
 } from './slices.ts';
-import type {
-  CampaignBindingSpec,
-  CampaignCellRecord,
-  CampaignCellSeed,
-  CampaignEditionRecord,
-  CampaignMatrixOverride,
-  CampaignMilestone,
-  CampaignRecord,
-  CampaignSliceApprovalRecord,
-  CampaignSpec,
-  CmpBriefReference,
-  DataBindingSnapshot,
+import {
+  CAMPAIGN_CELL_SCHEDULE_STATUSES,
+  type CampaignBindingSpec,
+  type CampaignCellEditorial,
+  type CampaignCellRecord,
+  type CampaignCellScheduleStatus,
+  type CampaignCellSeed,
+  type CampaignEditionRecord,
+  type CampaignMatrixOverride,
+  type CampaignMilestone,
+  type CampaignRecord,
+  type CampaignSliceApprovalRecord,
+  type CampaignSpec,
+  type CmpBriefReference,
+  type DataBindingSnapshot,
 } from './types.ts';
 
 export interface CampaignCaller {
@@ -401,6 +410,89 @@ function editionSummaryWire(edition: CampaignEditionRecord): Record<string, unkn
   };
 }
 
+function parseScheduleStatus(raw: unknown, fieldName: string): CampaignCellScheduleStatus | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || !(CAMPAIGN_CELL_SCHEDULE_STATUSES as readonly string[]).includes(raw.trim())) {
+    throw new CampaignHttpError(
+      400,
+      'INVALID_INPUT',
+      `${fieldName} must be one of: ${CAMPAIGN_CELL_SCHEDULE_STATUSES.join(', ')}`,
+    );
+  }
+  return raw.trim() as CampaignCellScheduleStatus;
+}
+
+function parseOptionalTimezone(raw: unknown, fieldName: string): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || raw.trim().length > 64 || !/^[A-Za-z0-9_./+-]+$/.test(raw.trim())) {
+    throw new CampaignHttpError(400, 'INVALID_INPUT', `${fieldName} must be a valid timezone identifier`);
+  }
+  return raw.trim();
+}
+
+function parseOptionalDestinationId(raw: unknown, fieldName: string): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || raw.trim().length > 128 || !/^[A-Za-z0-9_:.-]+$/.test(raw.trim())) {
+    throw new CampaignHttpError(400, 'INVALID_INPUT', `${fieldName} is invalid`);
+  }
+  return raw.trim();
+}
+
+function parseOptionalAssignee(raw: unknown, fieldName: string): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || raw.trim().length > 200 || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new CampaignHttpError(400, 'INVALID_INPUT', `${fieldName} must be at most 200 printable characters`);
+  }
+  return raw.trim();
+}
+
+function parseCellEditorialOrThrow(raw: unknown, opts?: { allowEmptyClear?: boolean }): CampaignCellEditorial {
+  try {
+    return normalizeCellEditorial(raw, opts);
+  } catch (err) {
+    if (err instanceof EditorialValidationError) {
+      throw new CampaignHttpError(400, err.code, err.message);
+    }
+    throw err;
+  }
+}
+
+function validateCellScheduleWindows(params: {
+  publishAt?: string;
+  embargoUntil?: string;
+  expiresAt?: string;
+  label?: string;
+}): void {
+  const prefix = params.label ? `${params.label}: ` : '';
+  if (params.embargoUntil && params.publishAt) {
+    if (Date.parse(params.embargoUntil) > Date.parse(params.publishAt)) {
+      throw new CampaignHttpError(400, 'INVALID_INPUT', `${prefix}embargoUntil must be on or before publishAt`);
+    }
+  }
+  if (params.expiresAt && params.publishAt) {
+    if (Date.parse(params.expiresAt) <= Date.parse(params.publishAt)) {
+      throw new CampaignHttpError(400, 'INVALID_INPUT', `${prefix}expiresAt must be after publishAt`);
+    }
+  }
+  if (params.embargoUntil && params.expiresAt) {
+    if (Date.parse(params.expiresAt) <= Date.parse(params.embargoUntil)) {
+      throw new CampaignHttpError(400, 'INVALID_INPUT', `${prefix}expiresAt must be after embargoUntil`);
+    }
+  }
+}
+
+function editorialApprovalFingerprint(editorial: CampaignCellEditorial | undefined): string {
+  const ed = editorial ?? {};
+  return canonicalJson({
+    title: ed.title ?? '',
+    postCopy: ed.postCopy ?? '',
+    altText: ed.altText ?? '',
+    ctaLabel: ed.ctaLabel ?? '',
+    utmUrl: ed.utmUrl ?? '',
+    hashtags: ed.hashtags ?? [],
+  });
+}
+
 function cellWire(cell: CampaignCellRecord, render?: RenderRecord | null): Record<string, unknown> {
   return {
     id: cell.id,
@@ -419,7 +511,141 @@ function cellWire(cell: CampaignCellRecord, render?: RenderRecord | null): Recor
     reused: Boolean(cell.reusedFromEditionId),
     targetAt: cell.targetAt ?? null,
     publishAt: cell.publishAt ?? null,
+    editorial: cell.editorial ?? {},
+    scheduleStatus: cell.scheduleStatus ?? 'planned',
+    embargoUntil: cell.embargoUntil ?? null,
+    expiresAt: cell.expiresAt ?? null,
+    timezone: cell.timezone ?? null,
+    destinationId: cell.destinationId ?? null,
+    assignee: cell.assignee ?? null,
+    publishedUrl: cell.publishedUrl ?? null,
+    publishedAt: cell.publishedAt ?? null,
+    lastDeliveryId: cell.lastDeliveryId ?? null,
+    updatedAt: cell.updatedAt ?? cell.createdAt,
     ...(render ? { render: renderWire(render) } : {}),
+  };
+}
+
+export interface WorkCalendarSlotWire {
+  id: string;
+  campaignId: string;
+  campaignName: string;
+  campaignSlug: string | null;
+  editionId: string;
+  editionNumber: number;
+  cellKey: string;
+  coordinates: Record<string, string>;
+  toolId: string;
+  format: string;
+  inputs: Record<string, unknown>;
+  resolvedInputs: Record<string, unknown>;
+  title: string | null;
+  channel: string | null;
+  locale: string | null;
+  editorial: CampaignCellEditorial;
+  scheduleStatus: CampaignCellScheduleStatus;
+  status: CampaignCellScheduleStatus;
+  approvalState: 'none' | 'pending' | 'approved' | 'rejected' | 'stale' | 'withdrawn';
+  coveringSlices: Array<{ sliceKey: string; state: string }>;
+  targetAt: string | null;
+  publishAt: string | null;
+  embargoUntil: string | null;
+  expiresAt: string | null;
+  timezone: string | null;
+  destinationId: string | null;
+  assignee: string | null;
+  renderId: string | null;
+  deliveryState: string | null;
+  publishedUrl: string | null;
+  publishedAt: string | null;
+  lastDeliveryId: string | null;
+  updatedAt: string;
+}
+
+function resolveSlotApprovalState(
+  cell: CampaignCellRecord,
+  sliceApprovals: readonly CampaignSliceApprovalRecord[],
+): { approvalState: WorkCalendarSlotWire['approvalState']; coveringSlices: Array<{ sliceKey: string; state: string }> } {
+  const covering = sliceApprovals.filter(
+    (sa) => cellMatchesSelector(cell, sa.selector) || sa.cellKeys.includes(cell.cellKey),
+  );
+  if (!covering.length) return { approvalState: 'none', coveringSlices: [] };
+  const coveringSlices = covering.map((sa) => ({ sliceKey: sa.sliceKey, state: sa.state }));
+  const states = new Set(covering.map((sa) => sa.state));
+  const approvalState: WorkCalendarSlotWire['approvalState'] = states.has('rejected')
+    ? 'rejected'
+    : states.has('stale')
+      ? 'stale'
+      : states.has('pending')
+        ? 'pending'
+        : states.has('withdrawn')
+          ? 'withdrawn'
+          : 'approved';
+  return { approvalState, coveringSlices };
+}
+
+function matchLatestCellDelivery(
+  cell: CampaignCellRecord,
+  editionId: string,
+  deliveries: readonly DeliveryRecord[],
+): DeliveryRecord | undefined {
+  if (cell.lastDeliveryId) {
+    const exact = deliveries.find((d) => d.id === cell.lastDeliveryId);
+    if (exact) return exact;
+  }
+  if (cell.renderId) {
+    return deliveries.find((d) => d.editionId === editionId && d.sourceRenderId === cell.renderId);
+  }
+  return undefined;
+}
+
+function buildWorkCalendarSlotWire(params: {
+  campaign: CampaignRecord;
+  edition: CampaignEditionRecord;
+  cell: CampaignCellRecord;
+  sliceApprovals: readonly CampaignSliceApprovalRecord[];
+  deliveries: readonly DeliveryRecord[];
+}): WorkCalendarSlotWire {
+  const { campaign, edition, cell, sliceApprovals, deliveries } = params;
+  const { approvalState, coveringSlices } = resolveSlotApprovalState(cell, sliceApprovals);
+  const latestDelivery = matchLatestCellDelivery(cell, edition.id, deliveries);
+  const scheduleStatus = cell.scheduleStatus ?? 'planned';
+  const editorial = cell.editorial ?? {};
+  const channel = editorial.channel ?? cell.coordinates.channel ?? null;
+  return {
+    id: cell.id,
+    campaignId: campaign.id,
+    campaignName: campaign.name,
+    campaignSlug: campaign.slug ?? null,
+    editionId: edition.id,
+    editionNumber: edition.editionNumber,
+    cellKey: cell.cellKey,
+    coordinates: cell.coordinates,
+    toolId: cell.toolId,
+    format: cell.format,
+    inputs: cell.resolvedInputs,
+    resolvedInputs: cell.resolvedInputs,
+    title: editorial.title ?? null,
+    channel,
+    locale: cell.coordinates.locale ?? null,
+    editorial,
+    scheduleStatus,
+    status: scheduleStatus,
+    approvalState,
+    coveringSlices,
+    targetAt: cell.targetAt ?? edition.targetAt ?? campaign.targetAt ?? null,
+    publishAt: cell.publishAt ?? edition.publishAt ?? campaign.publishAt ?? null,
+    embargoUntil: cell.embargoUntil ?? null,
+    expiresAt: cell.expiresAt ?? null,
+    timezone: cell.timezone ?? null,
+    destinationId: cell.destinationId ?? latestDelivery?.destinationId ?? null,
+    assignee: cell.assignee ?? null,
+    renderId: cell.renderId ?? null,
+    deliveryState: latestDelivery?.state ?? null,
+    publishedUrl: cell.publishedUrl ?? latestDelivery?.url ?? null,
+    publishedAt: cell.publishedAt ?? latestDelivery?.deliveredAt ?? null,
+    lastDeliveryId: cell.lastDeliveryId ?? latestDelivery?.id ?? null,
+    updatedAt: cell.updatedAt ?? cell.createdAt,
   };
 }
 
@@ -788,6 +1014,7 @@ export function registerCampaignRoutes(
         }
       }
 
+      const priorCell = priorCellsByKey.get(draft.cellKey);
       builtCells.push({
         id: `ccl_${randomId(12)}`,
         campaignId: campaign.id,
@@ -804,9 +1031,20 @@ export function registerCampaignRoutes(
         dependencyHash,
         ...(renderId ? { renderId } : {}),
         ...(reusedFromEditionId ? { reusedFromEditionId } : {}),
-        ...(draft.targetAt ? { targetAt: draft.targetAt } : {}),
-        ...(draft.publishAt ? { publishAt: draft.publishAt } : {}),
+        ...(draft.targetAt ?? priorCell?.targetAt ? { targetAt: draft.targetAt ?? priorCell?.targetAt } : {}),
+        ...(draft.publishAt ?? priorCell?.publishAt ? { publishAt: draft.publishAt ?? priorCell?.publishAt } : {}),
+        editorial: priorCell?.editorial ? structuredClone(priorCell.editorial) : {},
+        scheduleStatus: priorCell?.scheduleStatus ?? 'planned',
+        ...(priorCell?.embargoUntil ? { embargoUntil: priorCell.embargoUntil } : {}),
+        ...(priorCell?.expiresAt ? { expiresAt: priorCell.expiresAt } : {}),
+        ...(priorCell?.timezone ? { timezone: priorCell.timezone } : {}),
+        ...(priorCell?.destinationId ? { destinationId: priorCell.destinationId } : {}),
+        ...(priorCell?.assignee ? { assignee: priorCell.assignee } : {}),
+        ...(reuse.reused && priorCell?.publishedUrl ? { publishedUrl: priorCell.publishedUrl } : {}),
+        ...(reuse.reused && priorCell?.publishedAt ? { publishedAt: priorCell.publishedAt } : {}),
+        ...(reuse.reused && priorCell?.lastDeliveryId ? { lastDeliveryId: priorCell.lastDeliveryId } : {}),
         createdAt: at,
+        updatedAt: at,
       });
     }
 
@@ -976,6 +1214,395 @@ export function registerCampaignRoutes(
     sendJson(res, 200, { campaigns: list.map((c) => campaignWire(c)) });
   }, { delivery: 'person-private' });
 
+  router.add('GET', '/api/v1/campaigns/calendar', async (req, res, ctx) => {
+    const caller = await requireCaller(req, res);
+    if (!caller) return;
+    try {
+      const canSeeAll = caller.user.role === 'owner' || caller.user.role === 'admin' || caller.user.role === 'approver';
+      const allCampaigns = await deps.store.listCampaigns(canSeeAll ? undefined : caller.principal);
+
+      const campaignIdFilter = ctx.url.searchParams.get('campaignId')?.trim() || undefined;
+      const channelFilter = ctx.url.searchParams.get('channel')?.trim().toLowerCase() || undefined;
+      const statusFilterRaw = ctx.url.searchParams.get('status')?.trim() || undefined;
+      const statusFilter = statusFilterRaw ? parseScheduleStatus(statusFilterRaw, 'status') : undefined;
+      const fromIso = parseIsoTimestamp(ctx.url.searchParams.get('from'), 'from');
+      const toIso = parseIsoTimestamp(ctx.url.searchParams.get('to'), 'to');
+      const fromMs = fromIso ? Date.parse(fromIso) : undefined;
+      const toMs = toIso ? Date.parse(toIso) : undefined;
+
+      const selectedCampaigns = campaignIdFilter
+        ? allCampaigns.filter((c) => c.id === campaignIdFilter)
+        : allCampaigns;
+
+      const items: WorkCalendarSlotWire[] = [];
+      for (const campaign of selectedCampaigns) {
+        if (!campaign.latestEdition) continue;
+        const editions = await deps.store.listCampaignEditions(campaign.id);
+        const latest = editions[0] ?? null;
+        if (!latest) continue;
+        const [cells, sliceApprovals, deliveries] = await Promise.all([
+          deps.store.listCampaignCells(latest.id),
+          deps.store.listCampaignSliceApprovals(latest.id),
+          deps.store.listCampaignDeliveries(campaign.id),
+        ]);
+        for (const cell of cells) {
+          const wire = buildWorkCalendarSlotWire({
+            campaign,
+            edition: latest,
+            cell,
+            sliceApprovals,
+            deliveries,
+          });
+          if (channelFilter) {
+            const slotCh = (wire.channel ?? '').toLowerCase();
+            const normalizedSlotCh = slotCh === 'twitter' ? 'x' : slotCh;
+            const normalizedFilterCh = channelFilter === 'twitter' ? 'x' : channelFilter;
+            if (normalizedSlotCh !== normalizedFilterCh) continue;
+          }
+          if (statusFilter && wire.scheduleStatus !== statusFilter) continue;
+          if (fromMs !== undefined || toMs !== undefined) {
+            const anchor = wire.publishAt ?? wire.targetAt;
+            if (!anchor) continue;
+            const anchorMs = Date.parse(anchor);
+            if (fromMs !== undefined && anchorMs < fromMs) continue;
+            if (toMs !== undefined && anchorMs > toMs) continue;
+          }
+          items.push(wire);
+        }
+      }
+
+      items.sort((a, b) => {
+        const aWhen = a.publishAt ?? a.targetAt;
+        const bWhen = b.publishAt ?? b.targetAt;
+        if (aWhen && bWhen) return aWhen.localeCompare(bWhen) || a.campaignId.localeCompare(b.campaignId) || a.cellKey.localeCompare(b.cellKey);
+        if (aWhen) return -1;
+        if (bWhen) return 1;
+        return b.updatedAt.localeCompare(a.updatedAt) || a.campaignId.localeCompare(b.campaignId) || a.cellKey.localeCompare(b.cellKey);
+      });
+
+      sendJson(res, 200, {
+        items,
+        campaigns: allCampaigns.map((c) => ({
+          id: c.id,
+          name: c.name,
+          slug: c.slug ?? null,
+          calendarRev: c.calendarRev,
+          latestEdition: c.latestEdition,
+          publishAt: c.publishAt ?? null,
+          updatedAt: c.updatedAt,
+        })),
+      }, { 'cache-control': 'private, no-store' });
+    } catch (err) {
+      if (err instanceof CampaignHttpError) return sendError(res, err.status, err.code, err.message, err.detail);
+      throw err;
+    }
+  }, { delivery: 'person-private' });
+
+  router.add('POST', '/api/v1/campaigns/sync-calendar', async (req, res) => {
+    const caller = await requireCaller(req, res);
+    if (!caller) return;
+    try {
+      const body = (await readJson(req, JSON_BODY_MEDIUM_BYTES)) as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendError(res, 400, 'INVALID_INPUT', 'JSON object body required');
+      }
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 200) : '';
+      if (!name) return sendError(res, 400, 'INVALID_INPUT', 'campaign name is required');
+      const slug = typeof body.slug === 'string' && body.slug.trim()
+        ? (/^[a-z0-9][a-z0-9-]{0,79}$/.test(body.slug.trim())
+            ? body.slug.trim()
+            : (() => { throw new CampaignHttpError(400, 'INVALID_INPUT', 'slug must be lowercase alphanumeric with hyphens'); })())
+        : undefined;
+      const description = typeof body.description === 'string' && body.description.trim()
+        ? body.description.trim().slice(0, 2000)
+        : undefined;
+
+      if (!Array.isArray(body.slots) || body.slots.length < 1 || body.slots.length > MAX_CAMPAIGN_CELLS) {
+        return sendError(res, 400, 'INVALID_INPUT', `slots must be an array of 1..${MAX_CAMPAIGN_CELLS} items`);
+      }
+
+      const at = nowIso();
+      let existingCampaign: CampaignRecord | null = null;
+      if (typeof body.campaignId === 'string' && body.campaignId.trim()) {
+        const found = await deps.store.getCampaign(body.campaignId.trim());
+        if (!found || (found.principal !== caller.principal && caller.user.role !== 'owner' && caller.user.role !== 'admin')) {
+          return sendError(res, 404, 'NOT_FOUND', 'campaign not found');
+        }
+        existingCampaign = found;
+      } else if (slug) {
+        const callerCampaigns = await deps.store.listCampaigns(caller.principal);
+        existingCampaign = callerCampaigns.find((c) => c.slug === slug) ?? null;
+      }
+
+      const campaignId = existingCampaign?.id ?? `cmp_${randomId(12)}`;
+      const campaignPrincipal = existingCampaign?.principal ?? caller.principal;
+      const editions = existingCampaign ? await deps.store.listCampaignEditions(campaignId) : [];
+      const priorEdition = editions[0] ?? null;
+      const priorCells = priorEdition ? await deps.store.listCampaignCells(priorEdition.id) : [];
+      const priorByKey = new Map(priorCells.map((c) => [c.cellKey, c]));
+      const priorApprovals = priorEdition ? await deps.store.listCampaignSliceApprovals(priorEdition.id) : [];
+
+      const editionId = priorEdition?.id ?? `ced_${randomId(12)}`;
+      const editionNumber = priorEdition?.editionNumber ?? 1;
+
+      const builtCells: CampaignCellRecord[] = [];
+      const builtSeeds: CampaignCellSeed[] = [];
+      const seenKeys = new Set<string>();
+
+      for (let idx = 0; idx < body.slots.length; idx++) {
+        const rawSlot = body.slots[idx];
+        if (!rawSlot || typeof rawSlot !== 'object' || Array.isArray(rawSlot)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', `slots[${idx}] must be an object`);
+        }
+        const slot = rawSlot as Record<string, unknown>;
+        const coords = parseCoordinates(slot.coordinates);
+        if (typeof slot.channel === 'string' && slot.channel.trim() && !coords.channel && !/[&=\r\n]/.test(slot.channel.trim())) {
+          coords.channel = slot.channel.trim().toLowerCase();
+        }
+        if (typeof slot.locale === 'string' && slot.locale.trim() && !coords.locale && !/[&=\r\n]/.test(slot.locale.trim())) {
+          coords.locale = slot.locale.trim();
+        }
+
+        const rawCellKey = typeof slot.cellKey === 'string' && slot.cellKey.trim()
+          ? slot.cellKey.trim()
+          : typeof slot.uid === 'string' && slot.uid.trim()
+            ? slot.uid.trim()
+            : undefined;
+        const cellKey = rawCellKey ?? formatCellKey(coords, Object.keys(coords).length ? undefined : `slot-${idx + 1}`);
+        if (!CELL_KEY_SAFE.test(cellKey)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', `slots[${idx}] cellKey "${cellKey}" is invalid`);
+        }
+        if (seenKeys.has(cellKey)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', `duplicate slot cellKey "${cellKey}"`);
+        }
+        seenKeys.add(cellKey);
+
+        const toolId = typeof slot.toolId === 'string' ? slot.toolId.trim() : '';
+        const format = typeof slot.format === 'string' ? slot.format.trim().toLowerCase() : '';
+        if (!toolId || !/^[A-Za-z0-9_.-]{1,128}$/.test(toolId)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', `slots[${idx}] requires a valid toolId`);
+        }
+        if (!format || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(format)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', `slots[${idx}] requires a valid format`);
+        }
+
+        const rawInputs = slot.inputs ?? slot.values ?? {};
+        if (typeof rawInputs !== 'object' || rawInputs === null || Array.isArray(rawInputs)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', `slots[${idx}] inputs must be an object`);
+        }
+        const resolvedInputs = structuredClone(rawInputs) as Record<string, unknown>;
+        const watermark = slot.watermark === true;
+
+        const publishAt = parseIsoTimestamp(slot.publishAt, `slots[${idx}].publishAt`);
+        const targetAt = parseIsoTimestamp(slot.targetAt, `slots[${idx}].targetAt`);
+        const embargoUntil = parseIsoTimestamp(slot.embargoUntil, `slots[${idx}].embargoUntil`);
+        const expiresAt = parseIsoTimestamp(slot.expiresAt, `slots[${idx}].expiresAt`);
+        validateCellScheduleWindows({ publishAt, embargoUntil, expiresAt, label: `slots[${idx}]` });
+
+        const timezone = parseOptionalTimezone(slot.timezone, `slots[${idx}].timezone`);
+        const scheduleStatus = parseScheduleStatus(slot.scheduleStatus ?? slot.status, `slots[${idx}].scheduleStatus`);
+        const destinationId = parseOptionalDestinationId(slot.destinationId, `slots[${idx}].destinationId`);
+        const assignee = parseOptionalAssignee(slot.assignee, `slots[${idx}].assignee`);
+
+        let explicitPublishedUrl: string | undefined;
+        if (slot.publishedUrl !== undefined && slot.publishedUrl !== null && slot.publishedUrl !== '') {
+          try {
+            explicitPublishedUrl = validateUtmUrl(slot.publishedUrl, `slots[${idx}].publishedUrl`);
+          } catch (err) {
+            throw new CampaignHttpError(400, 'INVALID_INPUT', (err as Error).message);
+          }
+        }
+
+        const parsedEditorial = parseCellEditorialOrThrow(slot.editorial);
+        if (typeof slot.title === 'string' && slot.title.trim() && !parsedEditorial.title) {
+          parsedEditorial.title = slot.title.trim().slice(0, 300);
+        }
+        if (typeof slot.channel === 'string' && slot.channel.trim() && !parsedEditorial.channel) {
+          parsedEditorial.channel = slot.channel.trim().toLowerCase().slice(0, 64);
+        }
+
+        const dependencyHash = computeCellDependencyHash({
+          toolId,
+          format,
+          resolvedInputs,
+          bindingRowDigest: null,
+          watermark,
+        });
+
+        const prior = priorByKey.get(cellKey);
+        const effectiveStatus = scheduleStatus ?? prior?.scheduleStatus ?? 'planned';
+        const effectivePublishedUrl = explicitPublishedUrl ?? prior?.publishedUrl;
+
+        builtCells.push({
+          id: prior?.id ?? `ccl_${randomId(12)}`,
+          campaignId,
+          editionId,
+          cellKey,
+          coordinates: coords,
+          toolId,
+          format,
+          resolvedInputs,
+          watermark,
+          dependencyHash,
+          ...(prior?.renderId ? { renderId: prior.renderId } : {}),
+          ...(prior?.reusedFromEditionId ? { reusedFromEditionId: prior.reusedFromEditionId } : {}),
+          ...(targetAt ? { targetAt } : {}),
+          ...(publishAt ? { publishAt } : {}),
+          editorial: parsedEditorial,
+          scheduleStatus: effectiveStatus,
+          ...(embargoUntil ? { embargoUntil } : {}),
+          ...(expiresAt ? { expiresAt } : {}),
+          ...(timezone ? { timezone } : {}),
+          ...(destinationId ? { destinationId } : {}),
+          ...(assignee ? { assignee } : {}),
+          ...(effectivePublishedUrl ? { publishedUrl: effectivePublishedUrl } : {}),
+          ...(prior?.publishedAt ? { publishedAt: prior.publishedAt } : {}),
+          ...(prior?.lastDeliveryId ? { lastDeliveryId: prior.lastDeliveryId } : {}),
+          createdAt: prior?.createdAt ?? at,
+          updatedAt: at,
+        });
+
+        builtSeeds.push({
+          cellKey,
+          ...(Object.keys(coords).length ? { coordinates: coords } : {}),
+          toolId,
+          format,
+          inputs: resolvedInputs,
+          ...(watermark ? { watermark: true } : {}),
+          ...(targetAt ? { targetAt } : {}),
+          ...(publishAt ? { publishAt } : {}),
+          ...(embargoUntil ? { embargoUntil } : {}),
+          ...(expiresAt ? { expiresAt } : {}),
+          ...(timezone ? { timezone } : {}),
+          scheduleStatus: effectiveStatus,
+          ...(destinationId ? { destinationId } : {}),
+          ...(assignee ? { assignee } : {}),
+          ...(Object.keys(parsedEditorial).length ? { editorial: parsedEditorial } : {}),
+        });
+      }
+
+      const nextApprovals: CampaignSliceApprovalRecord[] = [];
+      for (const priorSa of priorApprovals) {
+        const matched = Object.keys(priorSa.selector).length > 0
+          ? matchSliceCells(builtCells, priorSa.selector)
+          : priorSa.sliceKey === '*'
+            ? [...builtCells].sort((a, b) => a.cellKey.localeCompare(b.cellKey))
+            : builtCells.filter((c) => priorSa.cellKeys.includes(c.cellKey)).sort((a, b) => a.cellKey.localeCompare(b.cellKey));
+        const nextDigest = computeSliceDigest(matched);
+        const anyCellChanged = matched.length === 0
+          || nextDigest !== priorSa.cellsDigest
+          || matched.some((nextCell) => {
+            const oldCell = priorByKey.get(nextCell.cellKey);
+            if (!oldCell) return true;
+            if (oldCell.dependencyHash !== nextCell.dependencyHash) return true;
+            if (editorialApprovalFingerprint(oldCell.editorial) !== editorialApprovalFingerprint(nextCell.editorial)) return true;
+            if ((oldCell.publishAt ?? null) !== (nextCell.publishAt ?? null)) return true;
+            return false;
+          });
+        if (priorSa.state === 'approved' && anyCellChanged) {
+          nextApprovals.push({
+            ...priorSa,
+            cellKeys: matched.map((c) => c.cellKey),
+            cellsDigest: nextDigest,
+            state: 'stale',
+            updatedAt: at,
+          });
+        } else {
+          nextApprovals.push({
+            ...priorSa,
+            cellKeys: matched.map((c) => c.cellKey),
+            cellsDigest: nextDigest,
+          });
+        }
+      }
+
+      const nextSpec: CampaignSpec = {
+        ...(existingCampaign?.spec ?? { schema: 'lolly/campaign-v1' }),
+        schema: 'lolly/campaign-v1',
+        cells: builtSeeds,
+      };
+
+      const earliestPublishAt = builtCells
+        .map((c) => c.publishAt)
+        .filter((v): v is string => Boolean(v))
+        .sort()[0] ?? existingCampaign?.publishAt;
+
+      const nextCampaign: CampaignRecord = {
+        id: campaignId,
+        principal: campaignPrincipal,
+        name,
+        ...(description ?? existingCampaign?.description ? { description: description ?? existingCampaign?.description } : {}),
+        ...(slug ?? existingCampaign?.slug ? { slug: slug ?? existingCampaign?.slug } : {}),
+        calendarRev: existingCampaign?.calendarRev ?? 1,
+        latestEdition: editionNumber,
+        spec: nextSpec,
+        ...(existingCampaign?.targetAt ? { targetAt: existingCampaign.targetAt } : {}),
+        ...(earliestPublishAt ? { publishAt: earliestPublishAt } : {}),
+        createdBy: existingCampaign?.createdBy ?? caller.user.id,
+        createdAt: existingCampaign?.createdAt ?? at,
+        updatedAt: at,
+      };
+
+      const nextEdition: CampaignEditionRecord = {
+        id: editionId,
+        campaignId,
+        principal: campaignPrincipal,
+        editionNumber,
+        ...(priorEdition?.parentEditionId ? { parentEditionId: priorEdition.parentEditionId } : {}),
+        label: priorEdition?.label ?? 'Calendar coordination',
+        spec: nextSpec,
+        sourceSnapshots: priorEdition?.sourceSnapshots ?? [],
+        ...(priorEdition?.cmpBrief ? { cmpBrief: priorEdition.cmpBrief } : {}),
+        ...(priorEdition?.targetAt ? { targetAt: priorEdition.targetAt } : {}),
+        ...(earliestPublishAt ? { publishAt: earliestPublishAt } : {}),
+        createdBy: priorEdition?.createdBy ?? caller.user.id,
+        createdAt: priorEdition?.createdAt ?? at,
+      };
+
+      await deps.store.syncCampaignCoordination({
+        campaign: nextCampaign,
+        edition: nextEdition,
+        cells: builtCells,
+        sliceApprovals: nextApprovals,
+      });
+
+      await deps.audit(caller.principal, 'campaign.calendar.synced', `campaign:${campaignId}`, {
+        editionId,
+        editionNumber,
+        slots: builtCells.length,
+        created: !existingCampaign,
+      });
+
+      const deliveries = await deps.store.listCampaignDeliveries(campaignId);
+      const items = builtCells.map((cell) =>
+        buildWorkCalendarSlotWire({
+          campaign: nextCampaign,
+          edition: nextEdition,
+          cell,
+          sliceApprovals: nextApprovals,
+          deliveries,
+        }));
+
+      sendJson(res, existingCampaign ? 200 : 201, {
+        campaign: {
+          id: nextCampaign.id,
+          name: nextCampaign.name,
+          slug: nextCampaign.slug ?? null,
+          calendarRev: nextCampaign.calendarRev,
+          latestEdition: nextCampaign.latestEdition,
+          editionId: nextEdition.id,
+          editionNumber: nextEdition.editionNumber,
+          publishAt: nextCampaign.publishAt ?? null,
+          updatedAt: nextCampaign.updatedAt,
+        },
+        items,
+      }, { 'cache-control': 'private, no-store' });
+    } catch (err) {
+      if (err instanceof CampaignHttpError) return sendError(res, err.status, err.code, err.message, err.detail);
+      throw err;
+    }
+  });
+
   router.add('GET', '/api/v1/campaigns/:id', async (req, res, ctx) => {
     const caller = await requireCaller(req, res);
     if (!caller) return;
@@ -1071,7 +1698,224 @@ export function registerCampaignRoutes(
     sendJson(res, 200, diff);
   }, { delivery: 'person-private' });
 
-  router.add('POST', '/api/v1/campaigns/:id/slices/approve', async (req, res, ctx) => {
+  router.add('PATCH', '/api/v1/campaigns/:id/cells/:cellKey', async (req, res, ctx) => {
+    const caller = await requireCaller(req, res);
+    if (!caller) return;
+    try {
+      const campaign = await deps.store.getCampaign(ctx.params.id!);
+      if (!campaign || (campaign.principal !== caller.principal && caller.user.role !== 'owner' && caller.user.role !== 'admin')) {
+        return sendError(res, 404, 'NOT_FOUND', 'campaign not found');
+      }
+      const body = (await readJson(req, JSON_BODY_MEDIUM_BYTES)) as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendError(res, 400, 'INVALID_INPUT', 'JSON object body required');
+      }
+
+      const queryEdition = ctx.url.searchParams.get('editionId')?.trim();
+      const editionRef = queryEdition
+        ? queryEdition
+        : body.editionId !== undefined
+          ? (typeof body.editionId === 'number' || typeof body.editionId === 'string' ? body.editionId : '')
+          : campaign.latestEdition;
+      if (!editionRef) return sendError(res, 409, 'NO_EDITION', 'campaign has no editions');
+      const edition = await deps.store.getCampaignEdition(campaign.id, editionRef);
+      if (!edition) return sendError(res, 404, 'NOT_FOUND', 'campaign edition not found');
+
+      const cellKey = ctx.params.cellKey!;
+      const existing = await deps.store.getCampaignCell(edition.id, cellKey);
+      if (!existing) return sendError(res, 404, 'NOT_FOUND', `cell "${cellKey}" not found in edition`);
+
+      const resolveNullableTimestamp = (key: string, currentVal: string | undefined): string | undefined => {
+        if (!Object.hasOwn(body, key)) return currentVal;
+        const raw = body[key];
+        if (raw === null || raw === '') return undefined;
+        return parseIsoTimestamp(raw, key);
+      };
+
+      const nextPublishAt = resolveNullableTimestamp('publishAt', existing.publishAt);
+      const nextTargetAt = resolveNullableTimestamp('targetAt', existing.targetAt);
+      const nextEmbargoUntil = resolveNullableTimestamp('embargoUntil', existing.embargoUntil);
+      const nextExpiresAt = resolveNullableTimestamp('expiresAt', existing.expiresAt);
+      validateCellScheduleWindows({
+        publishAt: nextPublishAt,
+        embargoUntil: nextEmbargoUntil,
+        expiresAt: nextExpiresAt,
+      });
+
+      const nextTimezone = Object.hasOwn(body, 'timezone')
+        ? (body.timezone === null || body.timezone === '' ? undefined : parseOptionalTimezone(body.timezone, 'timezone'))
+        : existing.timezone;
+      const nextDestinationId = Object.hasOwn(body, 'destinationId')
+        ? (body.destinationId === null || body.destinationId === '' ? undefined : parseOptionalDestinationId(body.destinationId, 'destinationId'))
+        : existing.destinationId;
+      const nextAssignee = Object.hasOwn(body, 'assignee')
+        ? (body.assignee === null || body.assignee === '' ? undefined : parseOptionalAssignee(body.assignee, 'assignee'))
+        : existing.assignee;
+
+      let nextPublishedUrl = existing.publishedUrl;
+      if (Object.hasOwn(body, 'publishedUrl')) {
+        if (body.publishedUrl === null || body.publishedUrl === '') {
+          nextPublishedUrl = undefined;
+        } else {
+          try {
+            nextPublishedUrl = validateUtmUrl(body.publishedUrl, 'publishedUrl');
+          } catch (err) {
+            throw new CampaignHttpError(400, 'INVALID_INPUT', (err as Error).message);
+          }
+        }
+      }
+
+      const rawStatus = Object.hasOwn(body, 'scheduleStatus')
+        ? body.scheduleStatus
+        : Object.hasOwn(body, 'status')
+          ? body.status
+          : undefined;
+      const nextScheduleStatus = rawStatus !== undefined
+        ? (parseScheduleStatus(rawStatus, 'scheduleStatus') ?? existing.scheduleStatus ?? 'planned')
+        : (existing.scheduleStatus ?? 'planned');
+
+      const mergedEditorial: CampaignCellEditorial = { ...(existing.editorial ?? {}) };
+      if (Object.hasOwn(body, 'editorial')) {
+        if (body.editorial === null) {
+          for (const k of Object.keys(mergedEditorial) as Array<keyof CampaignCellEditorial>) {
+            delete mergedEditorial[k];
+          }
+        } else {
+          const patchEd = parseCellEditorialOrThrow(body.editorial, { allowEmptyClear: true });
+          const rawEd = body.editorial as Record<string, unknown>;
+          for (const key of ['title', 'postCopy', 'altText', 'ctaLabel', 'utmUrl', 'firstComment', 'channel'] as const) {
+            if (!Object.hasOwn(rawEd, key)) continue;
+            if (rawEd[key] === null || patchEd[key] === '') {
+              delete mergedEditorial[key];
+            } else if (patchEd[key] !== undefined) {
+              mergedEditorial[key] = patchEd[key];
+            }
+          }
+          if (Object.hasOwn(rawEd, 'hashtags')) {
+            if (rawEd.hashtags === null || (patchEd.hashtags && patchEd.hashtags.length === 0)) {
+              delete mergedEditorial.hashtags;
+            } else if (patchEd.hashtags) {
+              mergedEditorial.hashtags = patchEd.hashtags;
+            }
+          }
+        }
+      }
+      if (Object.hasOwn(body, 'channel')) {
+        if (body.channel === null || body.channel === '') {
+          delete mergedEditorial.channel;
+        } else if (typeof body.channel === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(body.channel.trim())) {
+          mergedEditorial.channel = body.channel.trim().toLowerCase();
+        } else {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', 'channel is invalid');
+        }
+      }
+
+      let nextResolvedInputs = existing.resolvedInputs;
+      let nextDependencyHash = existing.dependencyHash;
+      if (Object.hasOwn(body, 'inputs')) {
+        if (!body.inputs || typeof body.inputs !== 'object' || Array.isArray(body.inputs)) {
+          throw new CampaignHttpError(400, 'INVALID_INPUT', 'inputs must be an object');
+        }
+        nextResolvedInputs = structuredClone(body.inputs) as Record<string, unknown>;
+        nextDependencyHash = computeCellDependencyHash({
+          toolId: existing.toolId,
+          format: existing.format,
+          resolvedInputs: nextResolvedInputs,
+          bindingRowDigest: existing.bindingRowDigest ?? null,
+          watermark: existing.watermark,
+        });
+      }
+
+      const at = nowIso();
+      const nextCell: CampaignCellRecord = {
+        id: existing.id,
+        campaignId: existing.campaignId,
+        editionId: existing.editionId,
+        cellKey: existing.cellKey,
+        coordinates: existing.coordinates,
+        toolId: existing.toolId,
+        format: existing.format,
+        resolvedInputs: nextResolvedInputs,
+        ...(existing.bindingRowDigest ? { bindingRowDigest: existing.bindingRowDigest } : {}),
+        ...(existing.bindingSourceId ? { bindingSourceId: existing.bindingSourceId } : {}),
+        ...(existing.bindingRecordKey ? { bindingRecordKey: existing.bindingRecordKey } : {}),
+        watermark: existing.watermark,
+        dependencyHash: nextDependencyHash,
+        ...(existing.renderId ? { renderId: existing.renderId } : {}),
+        ...(existing.reusedFromEditionId ? { reusedFromEditionId: existing.reusedFromEditionId } : {}),
+        ...(nextTargetAt ? { targetAt: nextTargetAt } : {}),
+        ...(nextPublishAt ? { publishAt: nextPublishAt } : {}),
+        editorial: mergedEditorial,
+        scheduleStatus: nextScheduleStatus,
+        ...(nextEmbargoUntil ? { embargoUntil: nextEmbargoUntil } : {}),
+        ...(nextExpiresAt ? { expiresAt: nextExpiresAt } : {}),
+        ...(nextTimezone ? { timezone: nextTimezone } : {}),
+        ...(nextDestinationId ? { destinationId: nextDestinationId } : {}),
+        ...(nextAssignee ? { assignee: nextAssignee } : {}),
+        ...(nextPublishedUrl ? { publishedUrl: nextPublishedUrl } : {}),
+        ...(existing.publishedAt ? { publishedAt: existing.publishedAt } : {}),
+        ...(existing.lastDeliveryId ? { lastDeliveryId: existing.lastDeliveryId } : {}),
+        createdAt: existing.createdAt,
+        updatedAt: at,
+      };
+
+      await deps.store.putCampaignCell(nextCell);
+      await deps.store.putCampaign({ ...campaign, updatedAt: at });
+
+      const editorialChanged = editorialApprovalFingerprint(existing.editorial) !== editorialApprovalFingerprint(nextCell.editorial);
+      const publishMoved = (existing.publishAt ?? null) !== (nextCell.publishAt ?? null);
+      const inputsChanged = existing.dependencyHash !== nextCell.dependencyHash;
+
+      const allCells = await deps.store.listCampaignCells(edition.id);
+      let sliceApprovals = await deps.store.listCampaignSliceApprovals(edition.id);
+      const invalidatedSlices: string[] = [];
+
+      if (editorialChanged || publishMoved || inputsChanged) {
+        for (const sa of sliceApprovals) {
+          const coversCell = cellMatchesSelector(nextCell, sa.selector) || sa.cellKeys.includes(nextCell.cellKey);
+          if (!coversCell || sa.state !== 'approved') continue;
+          const matched = Object.keys(sa.selector).length > 0
+            ? matchSliceCells(allCells, sa.selector)
+            : sa.sliceKey === '*'
+              ? allCells
+              : allCells.filter((c) => sa.cellKeys.includes(c.cellKey));
+          const updatedSa: CampaignSliceApprovalRecord = {
+            ...sa,
+            cellsDigest: computeSliceDigest(matched),
+            state: 'stale',
+            updatedAt: at,
+          };
+          await deps.store.putCampaignSliceApproval(updatedSa);
+          invalidatedSlices.push(sa.sliceKey);
+        }
+        if (invalidatedSlices.length) {
+          sliceApprovals = await deps.store.listCampaignSliceApprovals(edition.id);
+        }
+      }
+
+      await deps.audit(caller.principal, 'campaign.cell.updated', `campaign:${campaign.id}`, {
+        editionId: edition.id,
+        cellKey: nextCell.cellKey,
+        scheduleStatus: nextCell.scheduleStatus,
+        invalidatedSlices,
+      });
+
+      const deliveries = await deps.store.listCampaignDeliveries(campaign.id);
+      const wire = buildWorkCalendarSlotWire({
+        campaign: { ...campaign, updatedAt: at },
+        edition,
+        cell: nextCell,
+        sliceApprovals,
+        deliveries,
+      });
+      sendJson(res, 200, { cell: wire, invalidatedSlices }, { 'cache-control': 'private, no-store' });
+    } catch (err) {
+      if (err instanceof CampaignHttpError) return sendError(res, err.status, err.code, err.message, err.detail);
+      throw err;
+    }
+  });
+
+  const handleApproveSlice: Parameters<typeof router.add>[2] = async (req, res, ctx) => {
     const caller = await requireCaller(req, res);
     if (!caller) return;
     try {
@@ -1082,9 +1926,19 @@ export function registerCampaignRoutes(
         return sendError(res, 400, 'INVALID_INPUT', 'JSON object body required');
       }
 
+      let rawSelectorSource: unknown = body.selector;
+      if (rawSelectorSource === undefined && typeof body.sliceKey === 'string' && body.sliceKey.includes('=')) {
+        const parsedFromKey: Record<string, string> = {};
+        for (const pair of body.sliceKey.split('&')) {
+          const eq = pair.indexOf('=');
+          if (eq > 0) parsedFromKey[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+        }
+        rawSelectorSource = parsedFromKey;
+      }
+
       let selector: Record<string, string>;
       try {
-        selector = normalizeSliceSelector(body.selector ?? {});
+        selector = normalizeSliceSelector(rawSelectorSource ?? {});
       } catch (err) {
         return sendError(res, 400, 'INVALID_INPUT', (err as Error).message);
       }
@@ -1097,12 +1951,22 @@ export function registerCampaignRoutes(
       if (!edition) return sendError(res, 404, 'NOT_FOUND', 'campaign edition not found');
 
       const cells = await deps.store.listCampaignCells(edition.id);
-      const matched = matchSliceCells(cells, selector);
+      const explicitCellKeys = Array.isArray(body.cellKeys)
+        ? new Set(body.cellKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0))
+        : null;
+      const matched = Object.keys(selector).length === 0 && explicitCellKeys && explicitCellKeys.size > 0
+        ? cells.filter((c) => explicitCellKeys.has(c.cellKey)).sort((a, b) => a.cellKey.localeCompare(b.cellKey))
+        : matchSliceCells(cells, selector);
       if (!matched.length) {
         return sendError(res, 422, 'EMPTY_SLICE', 'no cells in this edition match the slice selector');
       }
 
-      const sliceKey = formatSliceKey(selector);
+      const explicitSliceName = Object.keys(selector).length === 0
+        && typeof body.sliceKey === 'string'
+        && /^[A-Za-z0-9_.*=&:-]{1,200}$/.test(body.sliceKey.trim())
+        ? body.sliceKey.trim()
+        : undefined;
+      const sliceKey = explicitSliceName ?? formatSliceKey(selector);
       const cellsDigest = computeSliceDigest(matched);
       const targetAt = parseIsoTimestamp(body.targetAt, 'targetAt');
       const comment = typeof body.comment === 'string' && body.comment.trim() ? body.comment.trim().slice(0, 1000) : undefined;
@@ -1243,7 +2107,9 @@ export function registerCampaignRoutes(
       if (err instanceof CampaignHttpError) return sendError(res, err.status, err.code, err.message, err.detail);
       throw err;
     }
-  });
+  };
+  router.add('POST', '/api/v1/campaigns/:id/slices/approve', handleApproveSlice);
+  router.add('POST', '/api/v1/campaigns/:id/approvals', handleApproveSlice);
 
   router.add('POST', '/api/v1/campaigns/:id/deliveries', async (req, res, ctx) => {
     const caller = await requireCaller(req, res);
@@ -1255,7 +2121,8 @@ export function registerCampaignRoutes(
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return sendError(res, 400, 'INVALID_INPUT', 'JSON object body required');
       }
-      const destinationId = typeof body.destinationId === 'string' ? body.destinationId.trim() : '';
+      const rawDest = typeof body.destinationId === 'string' ? body.destinationId.trim() : '';
+      const destinationId = rawDest.startsWith('org:') ? rawDest.slice(4) : rawDest;
       if (!destinationId) return sendError(res, 400, 'INVALID_INPUT', 'destinationId is required');
 
       const grants = await deps.store.listGrants();
@@ -1314,6 +2181,7 @@ export function registerCampaignRoutes(
       }
 
       const explicitNotBefore = parseIsoTimestamp(body.deliverNotBefore, 'deliverNotBefore');
+      const useCellSchedule = body.useCellSchedule === true;
       const namePrefix = typeof body.namePrefix === 'string' && body.namePrefix.trim()
         ? body.namePrefix.trim().slice(0, 80)
         : (campaign.slug ?? (campaign.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'campaign'));
@@ -1324,9 +2192,44 @@ export function registerCampaignRoutes(
       const at = nowIso();
       const nowMs = Date.parse(at);
 
-      const stagedItems: Array<{ delivery: DeliveryRecord; bytes: Uint8Array; futureScheduled: boolean }> = [];
+      const stagedItems: Array<{ cell: CampaignCellRecord; delivery: DeliveryRecord; bytes: Uint8Array; futureScheduled: boolean }> = [];
 
       for (const cell of selectedCells) {
+        const cellScheduleAt = useCellSchedule ? cell.publishAt : undefined;
+        const deliverNotBefore = explicitNotBefore ?? cellScheduleAt;
+
+        if (cell.embargoUntil) {
+          const embargoMs = Date.parse(cell.embargoUntil);
+          if (!deliverNotBefore) {
+            if (nowMs < embargoMs) {
+              return sendError(
+                res,
+                409,
+                'EMBARGO_ACTIVE',
+                `cell ${cell.cellKey} is under embargo until ${cell.embargoUntil}`,
+              );
+            }
+          } else if (Date.parse(deliverNotBefore) < embargoMs) {
+            return sendError(
+              res,
+              409,
+              'EMBARGO_ACTIVE',
+              `deliverNotBefore (${deliverNotBefore}) precedes cell ${cell.cellKey} embargo (${cell.embargoUntil})`,
+            );
+          }
+        }
+        if (cell.expiresAt) {
+          const expiresMs = Date.parse(cell.expiresAt);
+          const effectiveSendMs = deliverNotBefore ? Date.parse(deliverNotBefore) : nowMs;
+          if (effectiveSendMs >= expiresMs) {
+            return sendError(
+              res,
+              409,
+              'CELL_EXPIRED',
+              `cell ${cell.cellKey} expired at ${cell.expiresAt}`,
+            );
+          }
+        }
         if (!cell.renderId) {
           return sendError(res, 409, 'RENDER_NOT_SUCCEEDED', `cell ${cell.cellKey} has no render`);
         }
@@ -1365,7 +2268,6 @@ export function registerCampaignRoutes(
           : `${namePrefix}-v${edition.editionNumber}-${safeCellLabel}`.slice(0, 200);
         const mime = deliveryContentType(format);
 
-        const deliverNotBefore = explicitNotBefore;
         const futureScheduled = Boolean(deliverNotBefore && Date.parse(deliverNotBefore) > nowMs);
         const deliveryId = `del_${randomId(16)}`;
         const approvalId = approvalChain ? `apr_${randomId(8)}` : undefined;
@@ -1384,6 +2286,7 @@ export function registerCampaignRoutes(
           sha256,
           sliceApprovals,
           deliverNotBefore,
+          destinationId,
         });
         await storeReleasePacket(deps.blobs, packetBuilt);
 
@@ -1457,15 +2360,39 @@ export function registerCampaignRoutes(
           deliverNotBefore: deliverNotBefore ?? null,
         });
 
-        stagedItems.push({ delivery, bytes, futureScheduled: Boolean(approvalChain) || futureScheduled });
+        stagedItems.push({ cell, delivery, bytes, futureScheduled: Boolean(approvalChain) || futureScheduled });
       }
 
       const results: DeliveryRecord[] = [];
       for (const item of stagedItems) {
         if (item.futureScheduled) {
+          await deps.store.putCampaignCell({
+            ...item.cell,
+            scheduleStatus: 'scheduled',
+            destinationId: item.cell.destinationId ?? destinationId,
+            lastDeliveryId: item.delivery.id,
+            updatedAt: at,
+          });
           results.push(item.delivery);
         } else {
           const settled = await deps.runDelivery(item.delivery, item.bytes, at);
+          if (settled.state === 'delivered') {
+            await deps.store.putCampaignCell({
+              ...item.cell,
+              scheduleStatus: 'published',
+              destinationId: item.cell.destinationId ?? destinationId,
+              ...(settled.url ? { publishedUrl: settled.url } : {}),
+              publishedAt: settled.deliveredAt ?? at,
+              lastDeliveryId: settled.id,
+              updatedAt: settled.updatedAt,
+            });
+          } else {
+            await deps.store.putCampaignCell({
+              ...item.cell,
+              lastDeliveryId: settled.id,
+              updatedAt: settled.updatedAt,
+            });
+          }
           results.push(settled);
         }
       }

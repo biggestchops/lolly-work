@@ -283,7 +283,14 @@ import { createDataSourceDriver } from '../data-sources/registry.ts';
 import { dataSourceExposedTo, type ConfigDataSource } from '../data-sources/types.ts';
 import { dispatchDueDeliveries, startDeliveryScheduler, type DeliveryScheduler } from '../delivery/scheduler.ts';
 import { readCmpBrief } from '../campaigns/cmp-brief.ts';
-import { loadReleasePacket } from '../campaigns/packet.ts';
+import {
+  buildDirectReleasePacket,
+  EditorialValidationError,
+  loadReleasePacket,
+  parseEditorialHeader,
+  storeReleasePacket,
+  type ParsedEditorialHeader,
+} from '../campaigns/packet.ts';
 import { registerCampaignRoutes, type CampaignCaller, type CampaignService } from '../campaigns/routes.ts';
 import { registerTriggerRoutes } from '../triggers/routes.ts';
 import { resolveC2paSigner } from '../render/c2pa-signer.ts';
@@ -292,7 +299,7 @@ import { publicCard, shellStubFor } from '../shell/share-cards.ts';
 import { addressedToolArt, isToolKeyedCatalogPath, servedToolSidecar, toolArtAddress } from '../catalog/tool-sidecars.ts';
 import type { ProvenanceDoc, ProvenanceIngredient } from '../render/provenance.ts';
 import type { Profile } from '../render/contract.ts';
-import { ScryptBusyError, hashPassword, openSecret, randomId, sameString, scryptQueueFull, sealSecret, secretFingerprint, sha256Hex, verifyPassword } from '../lib/crypto.ts';
+import { ScryptBusyError, canonicalJson, hashPassword, openSecret, randomId, sameString, scryptQueueFull, sealSecret, secretFingerprint, sha256Hex, verifyPassword } from '../lib/crypto.ts';
 import { demoLandingHtml } from '../lib/demo-landing.ts';
 import { sanitizeEvent, summarize, type RawEvent } from '../telemetry/ingest.ts';
 import { messageAwaits, retireApprovalNotices, targetedMessages, type Message } from '../inbox/target.ts';
@@ -4306,14 +4313,32 @@ export function buildApp(deps: AppDeps): App {
         }
       }
       await authorize();
-      const provider = createDeliveryProvider(destination, deliverySecrets.get(destination.id), fetchImpl);
+      const deliveryEgressPolicy = {
+        ...config.network.providers,
+        maxBytes: Math.max(config.network.providers.maxBytes, config.delivery.maxBytes + 2 * 1024 * 1024),
+      };
+      const isCustomOrSocialKind = ['bluesky', 'mastodon', 'linkedin', 'discord', 'https', 'webdav'].includes(destination.kind);
+      const customUrlFetch = isCustomOrSocialKind && (!deps.fetchImpl || deps.providerResolver)
+        ? createProviderFetch(deliveryEgressPolicy, deps.fetchImpl, deps.providerResolver)
+        : deps.fetchImpl;
+      const provider = createDeliveryProvider(
+        destination,
+        deliverySecrets.get(destination.id),
+        customUrlFetch ?? fetchImpl,
+        (!deps.fetchImpl || deps.providerResolver)
+          ? { policy: deliveryEgressPolicy, ...(deps.providerResolver ? { resolver: deps.providerResolver } : {}) }
+          : undefined,
+      );
+      const saveProgress = async (progress: NonNullable<DeliveryRecord['providerProgress']>) => {
+        started = { ...started!, providerProgress: progress, updatedAt: appNow().toISOString() };
+        await store.putDelivery(started);
+      };
       const receipt = await provider.deliver({
         deliveryId: delivery.id,
         progress: started.providerProgress,
-        checkpoint: async (progress) => {
-          started = { ...started!, providerProgress: progress, updatedAt: appNow().toISOString() };
-          await store.putDelivery(started);
-        },
+        providerProgress: started.providerProgress,
+        checkpoint: saveProgress,
+        onProgress: saveProgress,
         authorize,
         bytes,
         name: delivery.name,
@@ -4344,24 +4369,42 @@ export function buildApp(deps: AppDeps): App {
         transformation: receipt.transformation,
         ...(delivery.campaignId ? { campaignId: delivery.campaignId } : {}),
       });
-      if (delivery.campaignId && delivery.editionId && delivery.sourceRenderId) {
+      if (delivery.campaignId && delivery.editionId) {
         try {
+          const packetCellKey = typeof (packet?.json?.campaign as { cellKey?: unknown } | undefined)?.cellKey === 'string'
+            ? ((packet!.json!.campaign as { cellKey: string }).cellKey)
+            : undefined;
           const edCells = await store.listCampaignCells(delivery.editionId);
           for (const cell of edCells) {
-            if (cell.renderId !== delivery.sourceRenderId || !cell.bindingSourceId || !cell.bindingRecordKey) continue;
-            const match = /^(sheets|airtable):\/\/([^/]+)\/(.*)$/.exec(cell.bindingSourceId);
-            if (!match) continue;
-            const ds = dataSourcesById.get(match[2]!);
-            if (!ds || ds.enabled === false || !ds.options?.writeback) continue;
-            const driver = createDataSourceDriver(ds, dataSourceSecrets.get(ds.id), fetchImpl);
-            await driver.writeBack?.(match[3]!, [{
-              recordKey: cell.bindingRecordKey,
-              status: 'delivered',
-              ...(receipt.url ? { url: receipt.url } : {}),
-              sha256: delivery.sha256,
-            }]);
+            const matchesCell = packetCellKey
+              ? cell.cellKey === packetCellKey
+              : (cell.lastDeliveryId === delivery.id || (Boolean(delivery.sourceRenderId) && cell.renderId === delivery.sourceRenderId));
+            if (!matchesCell) continue;
+            await store.putCampaignCell({
+              ...cell,
+              scheduleStatus: 'published',
+              ...(receipt.url ? { publishedUrl: receipt.url } : {}),
+              publishedAt: now,
+              lastDeliveryId: delivery.id,
+              updatedAt: now,
+            });
+            if (cell.bindingSourceId && cell.bindingRecordKey) {
+              const match = /^(sheets|airtable):\/\/([^/]+)\/(.*)$/.exec(cell.bindingSourceId);
+              if (match) {
+                const ds = dataSourcesById.get(match[2]!);
+                if (ds && ds.enabled !== false && ds.options?.writeback) {
+                  const driver = createDataSourceDriver(ds, dataSourceSecrets.get(ds.id), fetchImpl);
+                  await driver.writeBack?.(match[3]!, [{
+                    recordKey: cell.bindingRecordKey,
+                    status: 'delivered',
+                    ...(receipt.url ? { url: receipt.url } : {}),
+                    sha256: delivery.sha256,
+                  }]);
+                }
+              }
+            }
           }
-        } catch { /* best-effort writeback never rolls back an already-delivered receipt */ }
+        } catch { /* best-effort cell/writeback update never rolls back an already-delivered receipt */ }
       }
       return delivered;
     } catch (error) {
@@ -4490,6 +4533,23 @@ export function buildApp(deps: AppDeps): App {
       }
       deliverNotBefore = new Date(Date.parse(rawNotBefore)).toISOString();
     }
+    let parsedEditorial: ParsedEditorialHeader | undefined;
+    try {
+      parsedEditorial = parseEditorialHeader(req.headers['x-lolly-editorial']);
+    } catch (err) {
+      if (err instanceof EditorialValidationError) {
+        return sendError(res, 400, err.code, err.message);
+      }
+      return sendError(res, 400, 'INVALID_INPUT', 'invalid x-lolly-editorial header');
+    }
+    const now = appNow().toISOString();
+    if (parsedEditorial?.embargoUntil) {
+      const embargoMs = Date.parse(parsedEditorial.embargoUntil);
+      const effectiveSendMs = deliverNotBefore ? Date.parse(deliverNotBefore) : Date.parse(now);
+      if (effectiveSendMs < embargoMs) {
+        return sendError(res, 409, 'EMBARGO_ACTIVE', `slot is under embargo until ${parsedEditorial.embargoUntil}`);
+      }
+    }
     const selectingProject = ['projectId', 'fileId', 'checksum'].some(key => query.has(key));
     let projectInput: Awaited<ReturnType<typeof projectSubmissionInput>> = null;
     let bytes: Buffer, name: string, format: string, mime: string;
@@ -4524,8 +4584,11 @@ export function buildApp(deps: AppDeps): App {
     }
     if (!destination.formats.includes(format)) return sendError(res, 415, 'FORMAT_NOT_ALLOWED', `${format} is not allowed for this destination`);
     const sha256 = sha256Hex(bytes), version = destinationVersion(destination);
+    const editorialDigest = parsedEditorial ? sha256Hex(canonicalJson(parsedEditorial)) : undefined;
     const requestHash = sha256Hex(JSON.stringify({ destinationId, version, name, format, contentType: mime, size: bytes.length, sha256,
       ...(projectInput ? { projectSource: projectInput.source } : {}),
+      ...(deliverNotBefore ? { deliverNotBefore } : {}),
+      ...(editorialDigest ? { editorialDigest } : {}),
     }));
     const idempotencyKey = String(req.headers['idempotency-key'] ?? '').trim();
     if (idempotencyKey.length > 200) return sendError(res, 400, 'INVALID_INPUT', 'Idempotency-Key is at most 200 characters');
@@ -4543,7 +4606,20 @@ export function buildApp(deps: AppDeps): App {
     const id = `del_${randomId(16)}`;
     const approvalId = approvalChain ? `apr_${randomId(8)}` : undefined;
     const sourceRef = `delivery/${id}/source`;
-    const now = new Date().toISOString();
+    const packetBuilt = parsedEditorial
+      ? buildDirectReleasePacket({
+          deliveryId: id,
+          createdAt: now,
+          destinationId,
+          name,
+          format,
+          contentType: mime,
+          size: bytes.length,
+          sha256,
+          parsedEditorial,
+          deliverNotBefore,
+        })
+      : undefined;
     const delivery: DeliveryRecord = {
       id,
       principal,
@@ -4562,11 +4638,15 @@ export function buildApp(deps: AppDeps): App {
       ...(approvalId ? { approvalId } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(deliverNotBefore ? { deliverNotBefore } : {}),
+      ...(packetBuilt ? { packetBlobKey: packetBuilt.blobKey, packetSha256: packetBuilt.sha256 } : {}),
       createdAt: now,
       updatedAt: now,
     };
     try {
       await blobs.put(sourceRef, bytes, mime);
+      if (packetBuilt) {
+        await storeReleasePacket(blobs, packetBuilt);
+      }
       await store.putDelivery(delivery);
       if (approvalChain && approvalId) {
         await store.putApproval(createApproval({
@@ -4582,6 +4662,9 @@ export function buildApp(deps: AppDeps): App {
       }
     } catch (error) {
       try { await blobs.delete(sourceRef); } catch { /* best-effort orphan cleanup */ }
+      if (packetBuilt) {
+        try { await blobs.delete(packetBuilt.blobKey); } catch { /* best-effort packet cleanup */ }
+      }
       // Postgres' (principal,idempotency_key) unique index closes the race
       // between two replicas that both observed no record above. If this loser
       // can now see the winner, return normal idempotency semantics rather than

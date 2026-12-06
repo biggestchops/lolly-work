@@ -6,28 +6,51 @@ import { createBrandfolderDeliveryProvider, type BrandfolderDeliveryOptions } fr
 import { createCloudinaryDeliveryProvider, type CloudinaryDeliveryOptions } from './cloudinary.ts';
 import { createOptimizelyCmpDeliveryProvider, type OptimizelyCmpDeliveryOptions } from './optimizely-cmp.ts';
 import { createGitPrDeliveryProvider, type GitPrDeliveryOptions } from './git-pr.ts';
+import { createBlueskyDeliveryProvider, type BlueskyDeliveryOptions } from './bluesky.ts';
+import { createMastodonDeliveryProvider, type MastodonDeliveryOptions } from './mastodon.ts';
+import { createLinkedinDeliveryProvider, type LinkedinDeliveryOptions } from './linkedin.ts';
+import { createDiscordDeliveryProvider, type DiscordDeliveryOptions } from './discord.ts';
+import type { SocialNetworkOptions } from './social-common.ts';
 import type { ConfigDeliveryDestination, DeliveryProvider } from './types.ts';
 
 export function createDeliveryProvider(
   destination: ConfigDeliveryDestination,
   secret: string | undefined,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
+  network?: SocialNetworkOptions,
 ): DeliveryProvider {
+  const effectiveFetch = fetchImpl ?? fetch;
   switch (destination.kind) {
     case 'brandfolder':
-      return createBrandfolderDeliveryProvider(destination.options as unknown as BrandfolderDeliveryOptions, secret, fetchImpl);
+      return createBrandfolderDeliveryProvider(destination.options as unknown as BrandfolderDeliveryOptions, secret, effectiveFetch);
     case 'cloudinary':
-      return createCloudinaryDeliveryProvider(destination.options as unknown as CloudinaryDeliveryOptions, secret, fetchImpl);
+      return createCloudinaryDeliveryProvider(destination.options as unknown as CloudinaryDeliveryOptions, secret, effectiveFetch);
     case 'optimizely-cmp':
-      return createOptimizelyCmpDeliveryProvider(destination.options as unknown as OptimizelyCmpDeliveryOptions, secret, fetchImpl);
+      return createOptimizelyCmpDeliveryProvider(destination.options as unknown as OptimizelyCmpDeliveryOptions, secret, effectiveFetch);
     case 'git-pr':
-      return createGitPrDeliveryProvider(destination.options as unknown as GitPrDeliveryOptions, secret, fetchImpl);
+      return createGitPrDeliveryProvider(destination.options as unknown as GitPrDeliveryOptions, secret, effectiveFetch);
+    case 'bluesky':
+      return createBlueskyDeliveryProvider(
+        {
+          ...(destination.options as unknown as BlueskyDeliveryOptions),
+          ...(destination.maxBytes !== undefined ? { maxBytes: destination.maxBytes } : {}),
+        },
+        secret,
+        fetchImpl,
+        network,
+      );
+    case 'mastodon':
+      return createMastodonDeliveryProvider(destination.options as unknown as MastodonDeliveryOptions, secret, fetchImpl, network);
+    case 'linkedin':
+      return createLinkedinDeliveryProvider(destination.options as unknown as LinkedinDeliveryOptions, secret, fetchImpl, network);
+    case 'discord':
+      return createDiscordDeliveryProvider(destination.options as unknown as DiscordDeliveryOptions, secret, fetchImpl, network);
     case 's3':
-      return createS3DeliveryProvider(destination.options as unknown as S3DeliveryOptions, secret, fetchImpl);
+      return createS3DeliveryProvider(destination.options as unknown as S3DeliveryOptions, secret, effectiveFetch);
     case 'webdav':
-      return createWebdavDeliveryProvider(destination.options as unknown as WebdavDeliveryOptions, secret, fetchImpl);
+      return createWebdavDeliveryProvider(destination.options as unknown as WebdavDeliveryOptions, secret, effectiveFetch);
     case 'https':
-      return createHttpsDeliveryProvider(destination.options as unknown as HttpsDeliveryOptions, secret, fetchImpl);
+      return createHttpsDeliveryProvider(destination.options as unknown as HttpsDeliveryOptions, secret, effectiveFetch);
     default:
       throw new Error(`delivery destination kind not implemented: ${destination.kind}`);
   }

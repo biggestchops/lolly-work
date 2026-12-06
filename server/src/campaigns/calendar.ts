@@ -88,6 +88,37 @@ interface CalendarEventSpec {
   summary: string;
   description: string;
   categories?: string[];
+  status?: 'CONFIRMED' | 'CANCELLED' | 'TENTATIVE';
+  url?: string;
+}
+
+function icsStatusForScheduleStatus(scheduleStatus: string | undefined): 'CONFIRMED' | 'CANCELLED' | 'TENTATIVE' {
+  switch (scheduleStatus) {
+    case 'approved':
+    case 'scheduled':
+    case 'published':
+      return 'CONFIRMED';
+    case 'withdrawn':
+    case 'expired':
+      return 'CANCELLED';
+    default:
+      return 'TENTATIVE';
+  }
+}
+
+function cellEditorialDescription(baseLine: string, cell: CampaignCellRecord): string {
+  const parts = [baseLine];
+  const ed = cell.editorial;
+  const channel = ed?.channel ?? cell.coordinates.channel;
+  if (channel) parts.push(`Channel: ${channel}`);
+  if (cell.scheduleStatus) parts.push(`Status: ${cell.scheduleStatus}`);
+  if (cell.assignee) parts.push(`Assignee: ${cell.assignee}`);
+  if (cell.destinationId) parts.push(`Destination: ${cell.destinationId}`);
+  if (ed?.postCopy) parts.push(`Copy: ${ed.postCopy}`);
+  if (ed?.hashtags?.length) parts.push(`Hashtags: ${ed.hashtags.join(' ')}`);
+  if (ed?.utmUrl) parts.push(`Link: ${ed.utmUrl}`);
+  if (cell.publishedUrl) parts.push(`Published: ${cell.publishedUrl}`);
+  return parts.join('\n');
 }
 
 function addMinutesIso(isoString: string, minutes: number): string {
@@ -157,22 +188,36 @@ export function serializeCampaignIcs(params: {
   }
 
   for (const cell of params.cells ?? []) {
+    const icsStatus = icsStatusForScheduleStatus(cell.scheduleStatus);
+    const channelCat = (cell.editorial?.channel ?? cell.coordinates.channel)?.trim().toUpperCase();
+    const titleSuffix = cell.editorial?.title ? `: ${cell.editorial.title}` : '';
+    const linkUrl = cell.publishedUrl ?? cell.editorial?.utmUrl;
     if (cell.targetAt) {
       events.push({
         uid: `${campaign.id}-cell-${cell.id}-target@lolly.work`,
         at: cell.targetAt,
-        summary: `[Cell Target] ${campaign.name} (${cell.cellKey})`,
-        description: `Target deadline for cell ${cell.cellKey} (${cell.toolId}.${cell.format}).`,
-        categories: ['CELL', 'TARGET'],
+        summary: `[Cell Target] ${campaign.name} (${cell.cellKey})${titleSuffix}`,
+        description: cellEditorialDescription(
+          `Target deadline for cell ${cell.cellKey} (${cell.toolId}.${cell.format}).`,
+          cell,
+        ),
+        categories: ['CELL', 'TARGET', ...(channelCat ? [channelCat] : [])],
+        status: icsStatus,
+        ...(linkUrl ? { url: linkUrl } : {}),
       });
     }
     if (cell.publishAt) {
       events.push({
         uid: `${campaign.id}-cell-${cell.id}-publish@lolly.work`,
         at: cell.publishAt,
-        summary: `[Cell Publish] ${campaign.name} (${cell.cellKey})`,
-        description: `Publication window for cell ${cell.cellKey} (${cell.toolId}.${cell.format}).`,
-        categories: ['CELL', 'PUBLISH'],
+        summary: `[Cell Publish] ${campaign.name} (${cell.cellKey})${titleSuffix}`,
+        description: cellEditorialDescription(
+          `Publication window for cell ${cell.cellKey} (${cell.toolId}.${cell.format}).`,
+          cell,
+        ),
+        categories: ['CELL', 'PUBLISH', ...(channelCat ? [channelCat] : [])],
+        status: icsStatus,
+        ...(linkUrl ? { url: linkUrl } : {}),
       });
     }
   }
@@ -220,6 +265,12 @@ export function serializeCampaignIcs(params: {
     lines.push(`DTEND:${formatIcsUtcTimestamp(addMinutesIso(ev.at, 30))}`);
     lines.push(`SUMMARY:${escapeIcsText(ev.summary)}`);
     lines.push(`DESCRIPTION:${escapeIcsText(ev.description)}`);
+    if (ev.status) {
+      lines.push(`STATUS:${ev.status}`);
+    }
+    if (ev.url) {
+      lines.push(`URL:${escapeIcsText(ev.url)}`);
+    }
     if (ev.categories?.length) {
       lines.push(`CATEGORIES:${ev.categories.map(escapeIcsText).join(',')}`);
     }

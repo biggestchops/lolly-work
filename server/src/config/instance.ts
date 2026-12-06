@@ -2,6 +2,10 @@ import { validateBrandfolderDelivery, type BrandfolderDeliveryOptions } from '..
 import { validateCloudinaryDelivery, type CloudinaryDeliveryOptions } from '../delivery/cloudinary.ts';
 import { validateOptimizelyCmpDelivery, type OptimizelyCmpDeliveryOptions } from '../delivery/optimizely-cmp.ts';
 import { validateGitPrDelivery, type GitPrDeliveryOptions } from '../delivery/git-pr.ts';
+import { BLUESKY_DEFAULT_MAX_BYTES, validateBlueskyDelivery, type BlueskyDeliveryOptions } from '../delivery/bluesky.ts';
+import { validateMastodonDelivery, type MastodonDeliveryOptions } from '../delivery/mastodon.ts';
+import { validateLinkedinDelivery, type LinkedinDeliveryOptions } from '../delivery/linkedin.ts';
+import { validateDiscordDelivery, type DiscordDeliveryOptions } from '../delivery/discord.ts';
 import { DATA_SOURCE_KINDS, type ConfigDataSource } from '../data-sources/types.ts';
 import { validateDataSourceConfig } from '../data-sources/registry.ts';
 import type { ActivityPolicy } from '../policy/activity.ts';
@@ -1351,6 +1355,17 @@ export function parseConfig(json: string): InstanceConfig {
       validateOptimizelyCmpDelivery(destination.options as unknown as OptimizelyCmpDeliveryOptions);
     } else if (destination.kind === 'git-pr') {
       validateGitPrDelivery(destination.options as unknown as GitPrDeliveryOptions);
+    } else if (destination.kind === 'bluesky') {
+      destination.options = destination.options ?? {};
+      validateBlueskyDelivery(destination.options as unknown as BlueskyDeliveryOptions, destination.formats);
+      if (destination.maxBytes === undefined) destination.maxBytes = BLUESKY_DEFAULT_MAX_BYTES;
+    } else if (destination.kind === 'mastodon') {
+      validateMastodonDelivery(destination.options as unknown as MastodonDeliveryOptions, destination.formats);
+    } else if (destination.kind === 'linkedin') {
+      validateLinkedinDelivery(destination.options as unknown as LinkedinDeliveryOptions, destination.formats);
+    } else if (destination.kind === 'discord') {
+      destination.options = destination.options ?? {};
+      validateDiscordDelivery(destination.options as unknown as DiscordDeliveryOptions, destination.formats);
     } else if (destination.kind === 's3') {
       const bucket = destination.options?.bucket;
       if (typeof bucket !== 'string' || !bucket.trim()) throw new Error(`s3 delivery destination ${destination.id} needs options.bucket`);

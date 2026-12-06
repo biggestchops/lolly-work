@@ -15,7 +15,7 @@ export function consoleAccess(principal: PrincipalCtx, grants: Grant[], activity
   };
   const actions = [...new Set(Object.values(requirements).flat().concat([
     'brand.switch', 'brand.edit', 'catalog.provider.credential', 'catalog.provider.manage', 'catalog.edit',
-    'project.create', 'project.manage', 'session.create', 'approval.act', 'catalog.submit', 'catalog.submit.direct', 'catalog.expire', 'link.create', 'user.invite',
+    'project.create', 'project.manage', 'session.create', 'approval.act', 'delivery.create', 'catalog.submit', 'catalog.submit.direct', 'catalog.expire', 'link.create', 'user.invite',
     // The review panel offers a collection to join on approval (plan 299).
     'catalog.collection.manage',
   ]))].filter(action => evaluate(principal, action, ['*'], grants));
@@ -25,6 +25,6 @@ export function consoleAccess(principal: PrincipalCtx, grants: Grant[], activity
   views.agents = !!views.agents && activityAvailable(activity, principal.role);
   views.instance = ['design', 'first-use', 'flags', 'injectables', 'grants', 'tokens', 'chains', 'preview', 'setup', 'limits'].some(id => views[id]);
   views.users = principal.role === 'admin' || principal.role === 'owner';
-  for (const id of ['projects', 'approvals', 'docs', 'verify']) views[id] = true;
+  for (const id of ['projects', 'campaigns', 'approvals', 'docs', 'verify']) views[id] = true;
   return { actions, views };
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import { inTransaction, type RenderDatabase } from '../renders/batch-postgres.ts';
 import type {
+  CampaignCellEditorial,
   CampaignCellRecord,
+  CampaignCellScheduleStatus,
   CampaignEditionRecord,
   CampaignRecord,
   CampaignSliceApprovalRecord,
@@ -22,11 +24,14 @@ export interface CampaignAndTriggerStore {
   rotateCampaignCalendarRev(id: string, principal: string | undefined, updatedAt: string): Promise<CampaignRecord | null>;
 
   commitCampaignEdition(write: CampaignEditionWrite): Promise<{ edition: CampaignEditionRecord; reusedIdempotency: boolean }>;
+  syncCampaignCoordination(write: CampaignEditionWrite): Promise<void>;
   getCampaignEdition(campaignId: string, editionIdOrNumber: string | number, principal?: string): Promise<CampaignEditionRecord | null>;
   listCampaignEditions(campaignId: string, principal?: string): Promise<CampaignEditionRecord[]>;
   findCampaignEditionByIdempotency(campaignId: string, key: string): Promise<CampaignEditionRecord | null>;
 
   listCampaignCells(editionId: string): Promise<CampaignCellRecord[]>;
+  getCampaignCell(editionId: string, cellKey: string): Promise<CampaignCellRecord | null>;
+  putCampaignCell(cell: CampaignCellRecord): Promise<void>;
 
   putCampaignSliceApproval(approval: CampaignSliceApprovalRecord): Promise<void>;
   getCampaignSliceApproval(editionId: string, sliceKey: string): Promise<CampaignSliceApprovalRecord | null>;
@@ -39,6 +44,16 @@ export interface CampaignAndTriggerStore {
   deleteInboundTrigger(id: string): Promise<boolean>;
   touchInboundTrigger(id: string, firedAt: string): Promise<void>;
   recordTriggerNonce(triggerId: string, nonce: string, receivedAt: string, expiresAt: string): Promise<boolean>;
+}
+
+function normalizeStoredCell(cell: CampaignCellRecord): CampaignCellRecord {
+  const cloned = structuredClone(cell);
+  return {
+    ...cloned,
+    editorial: cloned.editorial ? structuredClone(cloned.editorial) : {},
+    scheduleStatus: cloned.scheduleStatus ?? 'planned',
+    updatedAt: cloned.updatedAt ?? cloned.createdAt,
+  };
 }
 
 function cloneTrigger(record: InboundTriggerRecord): InboundTriggerRecord {
@@ -94,12 +109,26 @@ export function createMemoryCampaignAndTriggerStore(): CampaignAndTriggerStore {
       editions.set(write.edition.id, structuredClone(write.edition));
       cellsByEdition.set(
         write.edition.id,
-        [...write.cells].sort((a, b) => a.cellKey.localeCompare(b.cellKey)).map((c) => structuredClone(c)),
+        [...write.cells].sort((a, b) => a.cellKey.localeCompare(b.cellKey)).map(normalizeStoredCell),
       );
       for (const sa of write.sliceApprovals) {
         sliceApprovals.set(sliceMapKey(sa.editionId, sa.sliceKey), structuredClone(sa));
       }
       return { edition: structuredClone(write.edition), reusedIdempotency: false };
+    },
+    async syncCampaignCoordination(write) {
+      campaigns.set(write.campaign.id, structuredClone(write.campaign));
+      editions.set(write.edition.id, structuredClone(write.edition));
+      cellsByEdition.set(
+        write.edition.id,
+        [...write.cells].sort((a, b) => a.cellKey.localeCompare(b.cellKey)).map(normalizeStoredCell),
+      );
+      for (const [k, sa] of sliceApprovals.entries()) {
+        if (sa.editionId === write.edition.id) sliceApprovals.delete(k);
+      }
+      for (const sa of write.sliceApprovals) {
+        sliceApprovals.set(sliceMapKey(sa.editionId, sa.sliceKey), structuredClone(sa));
+      }
     },
     async getCampaignEdition(campaignId, editionIdOrNumber, principal) {
       const asNum = typeof editionIdOrNumber === 'number'
@@ -126,7 +155,20 @@ export function createMemoryCampaignAndTriggerStore(): CampaignAndTriggerStore {
     },
 
     async listCampaignCells(editionId) {
-      return (cellsByEdition.get(editionId) ?? []).map((c) => structuredClone(c));
+      return (cellsByEdition.get(editionId) ?? []).map(normalizeStoredCell);
+    },
+    async getCampaignCell(editionId, cellKey) {
+      const found = (cellsByEdition.get(editionId) ?? []).find((c) => c.cellKey === cellKey);
+      return found ? normalizeStoredCell(found) : null;
+    },
+    async putCampaignCell(cell) {
+      const normalized = normalizeStoredCell(cell);
+      const list = [...(cellsByEdition.get(normalized.editionId) ?? [])];
+      const idx = list.findIndex((c) => c.cellKey === normalized.cellKey);
+      if (idx >= 0) list[idx] = normalized;
+      else list.push(normalized);
+      list.sort((a, b) => a.cellKey.localeCompare(b.cellKey));
+      cellsByEdition.set(normalized.editionId, list);
     },
 
     async putCampaignSliceApproval(approval) {
@@ -228,6 +270,9 @@ function editionFromRow(r: Record<string, unknown>): CampaignEditionRecord {
 }
 
 function cellFromRow(r: Record<string, unknown>): CampaignCellRecord {
+  const createdAt = iso(r.created_at);
+  const rawUpdated = r.updated_at ? iso(r.updated_at) : createdAt;
+  const updatedAt = rawUpdated === '1970-01-01T00:00:00.000Z' ? createdAt : rawUpdated;
   return {
     id: r.id as string,
     campaignId: r.campaign_id as string,
@@ -246,7 +291,22 @@ function cellFromRow(r: Record<string, unknown>): CampaignCellRecord {
     ...(r.reused_from_edition_id ? { reusedFromEditionId: r.reused_from_edition_id as string } : {}),
     ...(r.target_at ? { targetAt: iso(r.target_at) } : {}),
     ...(r.publish_at ? { publishAt: iso(r.publish_at) } : {}),
-    createdAt: iso(r.created_at),
+    editorial: (r.editorial && typeof r.editorial === 'object' && !Array.isArray(r.editorial)
+      ? (r.editorial as CampaignCellEditorial)
+      : {}),
+    scheduleStatus: (typeof r.schedule_status === 'string' && r.schedule_status
+      ? (r.schedule_status as CampaignCellScheduleStatus)
+      : 'planned'),
+    ...(r.embargo_until ? { embargoUntil: iso(r.embargo_until) } : {}),
+    ...(r.expires_at ? { expiresAt: iso(r.expires_at) } : {}),
+    ...(r.timezone !== null && r.timezone !== undefined ? { timezone: r.timezone as string } : {}),
+    ...(r.destination_id !== null && r.destination_id !== undefined ? { destinationId: r.destination_id as string } : {}),
+    ...(r.assignee !== null && r.assignee !== undefined ? { assignee: r.assignee as string } : {}),
+    ...(r.published_url !== null && r.published_url !== undefined ? { publishedUrl: r.published_url as string } : {}),
+    ...(r.published_at ? { publishedAt: iso(r.published_at) } : {}),
+    ...(r.last_delivery_id !== null && r.last_delivery_id !== undefined ? { lastDeliveryId: r.last_delivery_id as string } : {}),
+    createdAt,
+    updatedAt,
   };
 }
 
@@ -376,8 +436,10 @@ export function createPostgresCampaignAndTriggerStore(pool: RenderDatabase): Cam
                id, campaign_id, edition_id, cell_key, coordinates, tool_id, format,
                resolved_inputs, binding_row_digest, binding_source_id, binding_record_key,
                watermark, dependency_hash, render_id, reused_from_edition_id,
-               target_at, publish_at, created_at)
-             values ($1,$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+               target_at, publish_at, editorial, schedule_status, embargo_until,
+               expires_at, timezone, destination_id, assignee, published_url,
+               published_at, last_delivery_id, created_at, updated_at)
+             values ($1,$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)`,
             [
               cell.id, cell.campaignId, cell.editionId, cell.cellKey,
               JSON.stringify(cell.coordinates), cell.toolId, cell.format,
@@ -385,7 +447,13 @@ export function createPostgresCampaignAndTriggerStore(pool: RenderDatabase): Cam
               cell.bindingSourceId ?? null, cell.bindingRecordKey ?? null,
               cell.watermark, cell.dependencyHash, cell.renderId ?? null,
               cell.reusedFromEditionId ?? null, cell.targetAt ?? null,
-              cell.publishAt ?? null, cell.createdAt,
+              cell.publishAt ?? null, JSON.stringify(cell.editorial ?? {}),
+              cell.scheduleStatus ?? 'planned', cell.embargoUntil ?? null,
+              cell.expiresAt ?? null, cell.timezone ?? null,
+              cell.destinationId ?? null, cell.assignee ?? null,
+              cell.publishedUrl ?? null, cell.publishedAt ?? null,
+              cell.lastDeliveryId ?? null, cell.createdAt,
+              cell.updatedAt ?? cell.createdAt,
             ],
           );
         }
@@ -412,6 +480,117 @@ export function createPostgresCampaignAndTriggerStore(pool: RenderDatabase): Cam
           );
         }
         return { edition: structuredClone(write.edition), reusedIdempotency: false };
+      });
+    },
+    async syncCampaignCoordination(write) {
+      return inTransaction(pool, async (client) => {
+        const c = write.campaign;
+        await client.query(
+          `insert into campaigns (
+             id, principal, name, description, slug, calendar_rev, latest_edition,
+             spec, target_at, publish_at, created_by, created_at, updated_at)
+           values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13)
+           on conflict (id) do update set
+             name=excluded.name, description=excluded.description, slug=excluded.slug,
+             latest_edition=excluded.latest_edition, spec=excluded.spec,
+             target_at=excluded.target_at, publish_at=excluded.publish_at,
+             updated_at=excluded.updated_at`,
+          [
+            c.id, c.principal, c.name, c.description ?? null, c.slug ?? null,
+            c.calendarRev, c.latestEdition, JSON.stringify(c.spec),
+            c.targetAt ?? null, c.publishAt ?? null, c.createdBy, c.createdAt, c.updatedAt,
+          ],
+        );
+        const e = write.edition;
+        await client.query(
+          `insert into campaign_editions (
+             id, campaign_id, principal, edition_number, parent_edition_id, label,
+             spec, source_snapshots, cmp_brief, target_at, publish_at, idempotency_key,
+             created_by, created_at)
+           values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14)
+           on conflict (id) do update set
+             label=excluded.label, spec=excluded.spec,
+             target_at=excluded.target_at, publish_at=excluded.publish_at`,
+          [
+            e.id, e.campaignId, e.principal, e.editionNumber, e.parentEditionId ?? null,
+            e.label ?? null, JSON.stringify(e.spec), JSON.stringify(e.sourceSnapshots),
+            e.cmpBrief ? JSON.stringify(e.cmpBrief) : null,
+            e.targetAt ?? null, e.publishAt ?? null, e.idempotencyKey ?? null,
+            e.createdBy, e.createdAt,
+          ],
+        );
+        const keptKeys = write.cells.map((cell) => cell.cellKey);
+        await client.query(
+          'delete from campaign_cells where edition_id = $1 and not (cell_key = any($2::text[]))',
+          [e.id, keptKeys],
+        );
+        for (const cell of write.cells) {
+          await client.query(
+            `insert into campaign_cells (
+               id, campaign_id, edition_id, cell_key, coordinates, tool_id, format,
+               resolved_inputs, binding_row_digest, binding_source_id, binding_record_key,
+               watermark, dependency_hash, render_id, reused_from_edition_id,
+               target_at, publish_at, editorial, schedule_status, embargo_until,
+               expires_at, timezone, destination_id, assignee, published_url,
+               published_at, last_delivery_id, created_at, updated_at)
+             values ($1,$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+             on conflict (edition_id, cell_key) do update set
+               coordinates=excluded.coordinates, tool_id=excluded.tool_id, format=excluded.format,
+               resolved_inputs=excluded.resolved_inputs, binding_row_digest=excluded.binding_row_digest,
+               binding_source_id=excluded.binding_source_id, binding_record_key=excluded.binding_record_key,
+               watermark=excluded.watermark, dependency_hash=excluded.dependency_hash,
+               render_id=excluded.render_id, reused_from_edition_id=excluded.reused_from_edition_id,
+               target_at=excluded.target_at, publish_at=excluded.publish_at,
+               editorial=excluded.editorial, schedule_status=excluded.schedule_status,
+               embargo_until=excluded.embargo_until, expires_at=excluded.expires_at,
+               timezone=excluded.timezone, destination_id=excluded.destination_id,
+               assignee=excluded.assignee, published_url=excluded.published_url,
+               published_at=excluded.published_at, last_delivery_id=excluded.last_delivery_id,
+               updated_at=excluded.updated_at`,
+            [
+              cell.id, cell.campaignId, cell.editionId, cell.cellKey,
+              JSON.stringify(cell.coordinates), cell.toolId, cell.format,
+              JSON.stringify(cell.resolvedInputs), cell.bindingRowDigest ?? null,
+              cell.bindingSourceId ?? null, cell.bindingRecordKey ?? null,
+              cell.watermark, cell.dependencyHash, cell.renderId ?? null,
+              cell.reusedFromEditionId ?? null, cell.targetAt ?? null,
+              cell.publishAt ?? null, JSON.stringify(cell.editorial ?? {}),
+              cell.scheduleStatus ?? 'planned', cell.embargoUntil ?? null,
+              cell.expiresAt ?? null, cell.timezone ?? null,
+              cell.destinationId ?? null, cell.assignee ?? null,
+              cell.publishedUrl ?? null, cell.publishedAt ?? null,
+              cell.lastDeliveryId ?? null, cell.createdAt,
+              cell.updatedAt ?? cell.createdAt,
+            ],
+          );
+        }
+        const keptSlices = write.sliceApprovals.map((sa) => sa.sliceKey);
+        await client.query(
+          'delete from campaign_slice_approvals where edition_id = $1 and not (slice_key = any($2::text[]))',
+          [e.id, keptSlices],
+        );
+        for (const sa of write.sliceApprovals) {
+          await client.query(
+            `insert into campaign_slice_approvals (
+               id, campaign_id, edition_id, slice_key, selector, cell_keys, cells_digest,
+               state, approval_id, carried_from_edition_id, decided_by, comment,
+               target_at, created_by, created_at, updated_at)
+             values ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+             on conflict (edition_id, slice_key) do update set
+               cell_keys=excluded.cell_keys, cells_digest=excluded.cells_digest,
+               state=excluded.state, approval_id=excluded.approval_id,
+               carried_from_edition_id=excluded.carried_from_edition_id,
+               decided_by=excluded.decided_by, comment=excluded.comment,
+               target_at=excluded.target_at, updated_at=excluded.updated_at`,
+            [
+              sa.id, sa.campaignId, sa.editionId, sa.sliceKey,
+              JSON.stringify(sa.selector), JSON.stringify(sa.cellKeys), sa.cellsDigest,
+              sa.state, sa.approvalId ?? null, sa.carriedFromEditionId ?? null,
+              sa.decidedBy ?? null, sa.comment ?? null, sa.targetAt ?? null,
+              sa.createdBy, sa.createdAt, sa.updatedAt,
+            ],
+          );
+        }
       });
     },
     async getCampaignEdition(campaignId, editionIdOrNumber, principal) {
@@ -454,6 +633,53 @@ export function createPostgresCampaignAndTriggerStore(pool: RenderDatabase): Cam
         [editionId],
       );
       return rows.map(cellFromRow);
+    },
+    async getCampaignCell(editionId, cellKey) {
+      const { rows } = await pool.query(
+        'select * from campaign_cells where edition_id = $1 and cell_key = $2',
+        [editionId, cellKey],
+      );
+      return rows[0] ? cellFromRow(rows[0]) : null;
+    },
+    async putCampaignCell(cell) {
+      await pool.query(
+        `insert into campaign_cells (
+           id, campaign_id, edition_id, cell_key, coordinates, tool_id, format,
+           resolved_inputs, binding_row_digest, binding_source_id, binding_record_key,
+           watermark, dependency_hash, render_id, reused_from_edition_id,
+           target_at, publish_at, editorial, schedule_status, embargo_until,
+           expires_at, timezone, destination_id, assignee, published_url,
+           published_at, last_delivery_id, created_at, updated_at)
+         values ($1,$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+         on conflict (edition_id, cell_key) do update set
+           coordinates=excluded.coordinates, tool_id=excluded.tool_id, format=excluded.format,
+           resolved_inputs=excluded.resolved_inputs, binding_row_digest=excluded.binding_row_digest,
+           binding_source_id=excluded.binding_source_id, binding_record_key=excluded.binding_record_key,
+           watermark=excluded.watermark, dependency_hash=excluded.dependency_hash,
+           render_id=excluded.render_id, reused_from_edition_id=excluded.reused_from_edition_id,
+           target_at=excluded.target_at, publish_at=excluded.publish_at,
+           editorial=excluded.editorial, schedule_status=excluded.schedule_status,
+           embargo_until=excluded.embargo_until, expires_at=excluded.expires_at,
+           timezone=excluded.timezone, destination_id=excluded.destination_id,
+           assignee=excluded.assignee, published_url=excluded.published_url,
+           published_at=excluded.published_at, last_delivery_id=excluded.last_delivery_id,
+           updated_at=excluded.updated_at`,
+        [
+          cell.id, cell.campaignId, cell.editionId, cell.cellKey,
+          JSON.stringify(cell.coordinates), cell.toolId, cell.format,
+          JSON.stringify(cell.resolvedInputs), cell.bindingRowDigest ?? null,
+          cell.bindingSourceId ?? null, cell.bindingRecordKey ?? null,
+          cell.watermark, cell.dependencyHash, cell.renderId ?? null,
+          cell.reusedFromEditionId ?? null, cell.targetAt ?? null,
+          cell.publishAt ?? null, JSON.stringify(cell.editorial ?? {}),
+          cell.scheduleStatus ?? 'planned', cell.embargoUntil ?? null,
+          cell.expiresAt ?? null, cell.timezone ?? null,
+          cell.destinationId ?? null, cell.assignee ?? null,
+          cell.publishedUrl ?? null, cell.publishedAt ?? null,
+          cell.lastDeliveryId ?? null, cell.createdAt,
+          cell.updatedAt ?? cell.createdAt,
+        ],
+      );
     },
 
     async putCampaignSliceApproval(sa) {

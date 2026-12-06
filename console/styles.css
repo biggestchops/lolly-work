@@ -1832,3 +1832,16 @@ html.account-inspector-open { overflow: hidden; }
   .quick-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .quick-actions .btn { white-space: normal; }
 }
+
+/* Content calendar view (#/campaigns) */
+.cal-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); margin-block: var(--sp-6); }
+.cal-toolbar select { min-width: 160px; }
+.cal-toolbar .cal-spacer { flex: 1 1 auto; }
+.cal-feed-box { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); margin-top: var(--sp-4); }
+.cal-feed-box input { flex: 1 1 280px; min-width: 0; font-family: var(--mono); font-size: 12px; }
+.cal-day-group { margin-block: var(--sp-7); }
+.cal-day-head { font-size: var(--ui-type-title); font-weight: 600; margin: 0 0 var(--sp-4); }
+.cal-slot-list { display: flex; flex-direction: column; gap: var(--sp-4); }
+.cal-slot-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); margin-top: var(--sp-2); font-size: 13px; color: var(--muted); }
+.cal-copy-preview { margin: var(--sp-4) 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; color: var(--ink); }
+.cal-slot-links { display: flex; flex-wrap: wrap; gap: var(--sp-4); margin-top: var(--sp-3); font-size: 13px; }
