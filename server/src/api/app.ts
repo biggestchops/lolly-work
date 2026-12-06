@@ -239,7 +239,7 @@ import { registerSetupRoutes } from '../setup/routes.ts';
 import { identitySettingsHash } from '../setup/configuration.ts';
 import { loadEngine } from '../render/contract.ts';
 import type { AuditFilter } from '../audit/filter.ts';
-import { flagGovernanceCatalog, hasFlagOpinion, normalizeFlagGovernance } from '../policy/feature-flags.ts';
+import { flagGovernanceCatalog, hasFlagOpinion, normalizeFlagGovernance, resolveFeatureFlags } from '../policy/feature-flags.ts';
 import { BUILTIN_UTILITY_VIEWS, DEFAULT_FIRST_EXPERIENCE, hasFirstExperienceOpinion, normalizeFirstExperience } from '../policy/first-experience.ts';
 import { createOfrepResolver } from '../policy/ofrep.ts';
 import { validatePublish, factsFor } from '../injectables/registry.ts';
@@ -1424,6 +1424,8 @@ export function buildApp(deps: AppDeps): App {
       ...authProvider(),
       ...(passkeysEnabled(config.instance.baseUrl) ? { passkeyManagementPath: '/api/auth/security' } : {}),
       ...(deps.agentRooms ? { documentAgentPath: '/api/workspace/mcp' } : {}),
+      // An account invitation needs no live room, so the path is announced on every host.
+      accountAgentPath: '/api/workspace/mcp',
       // The public sandbox (dev.enabled) serves the deployment docs to anyone - 
       // the console reads this so an anonymous visitor can land straight on the
       // Docs view (see console/app.js publicMode) instead of the sign-in gate.
@@ -11270,7 +11272,10 @@ export function buildApp(deps: AppDeps): App {
   registerProjectFolderRoutes(router, { store, memberOf, requireAction, projectAccessOf, audit });
   registerProjectTransferInventoryRoutes(router, { store, memberOf, requireAction, projectAccessOf, delegated: req => !!agentRequests.principal(req) });
   registerShareRoutes(router, { config, store, memberOf, requireAction, projectAccessOf, audit });
-  registerAgentRoutes(router, { store, config, blobs, memberOf, projectAccessOf, audit, origin: config.instance.baseUrl, rooms: deps.agentRooms, projectRequest: agentRequests.run });
+  registerAgentRoutes(router, { store, config, blobs, memberOf, projectAccessOf, audit, origin: config.instance.baseUrl, rooms: deps.agentRooms, projectRequest: agentRequests.run,
+    delegated: (req) => !!agentRequests.principal(req), routes: () => router.descriptions(),
+    accountRequest: agentRequests.answer, durableRenders: !!deps.onRenderRunner,
+    flagOn: async (id) => resolveFeatureFlags(await store.listFlagGovernance())[id]?.default === true });
 
   router.add('GET', '/api/v1/projects/:id/presence', async (req, res, ctx) => {
     const gate = await projectGate(req, res, ctx.params.id as string, 'viewer');

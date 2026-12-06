@@ -6,9 +6,9 @@ import { normalizeActivity } from '../activity/feed.ts';
 import { normalizeAgentClient } from './client-info.ts';
 import { displayName } from '../iam/member.ts';
 
-type Invitation = Omit<DocumentAgentRecord, 'tokenHash' | 'sessionId'> & { sessionId?: string };
+type Invitation = Omit<DocumentAgentRecord, 'tokenHash' | 'sessionId' | 'projectId'> & { sessionId?: string; projectId?: string };
 // Project invitations are supported by newer hosts; document-only hosts remain compatible.
-type ObservableStore = Store & { getProjectAgent?: (id: string) => Promise<Invitation | null> };
+type ObservableStore = Store & { getProjectAgent?: (id: string) => Promise<Invitation | null>; getAccountAgent?: (id: string) => Promise<Invitation | null> };
 export const EVENT_LIMIT = 10_000, AGENT_LIMIT = 500;
 const text = (value: unknown, max = 100) => typeof value === 'string' ? value.slice(0, max) : undefined;
 const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
@@ -28,7 +28,7 @@ export async function agentDashboard(store: ObservableStore, rooms?: AgentRoomBr
   // Bound query concurrency; no whole-project or whole-account inventory scans.
   for (let i = 0; i < ids.length; i += 8) {
     await Promise.all(ids.slice(i, i + 8).map(async id => {
-      records.set(id, await store.getDocumentAgent(id) ?? await store.getProjectAgent?.(id) ?? null);
+      records.set(id, await store.getDocumentAgent(id) ?? await store.getProjectAgent?.(id) ?? await store.getAccountAgent?.(id) ?? null);
     }));
   }
   const inviterIds = new Set<string>();
@@ -49,9 +49,11 @@ export async function agentDashboard(store: ObservableStore, rooms?: AgentRoomBr
     agents.push(...await Promise.all(ids.slice(i, i + 8).map(async id => {
       const record = records.get(id), recent = byAgent.get(id)!;
       const newest = recent[0]!;
-      const invitation = recent.find(e => ['agent.invite', 'agent.project-invite'].includes(e.action));
+      const invitation = recent.find(e => ['agent.invite', 'agent.project-invite', 'agent.account-invite'].includes(e.action));
+      // An account invitation has no project: it stands while its inviter does.
+      const account = record ? !record.projectId : recent.some(e => e.payload.scope === 'account');
       const invitedBy = record?.createdBy ?? text(recent.find(e => typeof e.payload.invitedBy === 'string')?.payload.invitedBy)?.replace(/^user:/, '') ?? invitation?.actor.id;
-      const projectId = record?.projectId ?? text(recent.find(e => typeof e.payload.projectId === 'string')?.payload.projectId)
+      const projectId = account ? undefined : record?.projectId ?? text(recent.find(e => typeof e.payload.projectId === 'string')?.payload.projectId)
         ?? recent.find(e => e.subject?.startsWith('project:'))?.subject?.slice(8);
       const sessionId = record?.sessionId ?? (invitation?.subject?.startsWith('session:') ? invitation.subject.slice(8) : undefined);
       const [project, session] = await Promise.all([projectId ? projectOf(projectId) : null, sessionId ? sessionOf(sessionId) : null]);
@@ -59,11 +61,11 @@ export async function agentDashboard(store: ObservableStore, rooms?: AgentRoomBr
       const client = normalizeAgentClient(reported?.payload.client);
       const calls = recent.filter(e => e.action === 'agent.tool-call');
       const status = !record ? 'unavailable' : record.revokedAt ? 'revoked' : Date.parse(record.expiresAt) <= now ? 'expired'
-        : !users.get(record.createdBy) || users.get(record.createdBy)?.disabledAt || !project || project.archivedAt || sessionId && (!session || session.deletedAt) ? 'unavailable' : 'active';
+        : !users.get(record.createdBy) || users.get(record.createdBy)?.disabledAt || !account && (!project || project.archivedAt) || sessionId && (!session || session.deletedAt) ? 'unavailable' : 'active';
       return {
         id, label: record?.label ?? text(recent.find(e => e.payload.agentLabel)?.payload.agentLabel, 80) ?? 'Agent',
         invitedBy: invitedBy ? { id: invitedBy, name: names[invitedBy] ?? 'Former member' } : null,
-        scope: sessionId ? 'document' : 'project', role: record?.role ?? text(invitation?.payload.role) ?? null,
+        scope: account ? 'account' : sessionId ? 'document' : 'project', role: record?.role ?? text(invitation?.payload.role) ?? null,
         project: projectId ? { id: projectId, name: project?.name ?? 'Unavailable project' } : null,
         session: sessionId ? { id: sessionId, name: text(session?.meta?.label) ?? text(session?.meta?.title) ?? text(session?.meta?.name) ?? sessionId, toolId: session?.toolId ?? null } : null,
         status, expiresAt: record?.expiresAt ?? null,
@@ -99,8 +101,8 @@ export async function agentDashboard(store: ObservableStore, rooms?: AgentRoomBr
       toolCalls: calls.length, succeeded: calls.filter(e => e.payload.outcome === 'succeeded').length,
       rejected: calls.filter(e => e.payload.outcome === 'rejected').length, partial: calls.filter(e => e.payload.outcome === 'partial').length,
       acceptedOps: calls.reduce((sum, e) => sum + count(e.payload.acceptedOps), 0), rejectedOps: calls.reduce((sum, e) => sum + count(e.payload.rejectedOps), 0),
-      invited: events.filter(e => ['agent.invite', 'agent.project-invite'].includes(e.action)).length,
-      revoked: events.filter(e => ['agent.revoke', 'agent.project-revoke'].includes(e.action)).length,
+      invited: events.filter(e => ['agent.invite', 'agent.project-invite', 'agent.account-invite'].includes(e.action)).length,
+      revoked: events.filter(e => ['agent.revoke', 'agent.project-revoke', 'agent.account-revoke'].includes(e.action)).length,
     }, agents, timeline, names,
   };
 }

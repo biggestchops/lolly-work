@@ -8,7 +8,7 @@ import { activeProjectFile, projectFileAssetId, projectFileCharge, type ProjectF
 import { initialBrandState } from '../brand/state.ts';
 import type { CollabReceipt } from './types.ts';
 import type { ProjectFolderRecord } from './types.ts';
-import type { DocumentAgentRecord, ProjectAgentRecord } from './types.ts';
+import type { AccountAgentRecord, DocumentAgentRecord, ProjectAgentRecord } from './types.ts';
 import {
   newestVersionFirst, normalizeSessionVersionAnnotation, normalizeSessionVersionWrite, planSessionVersionAnnotate, planSessionVersionPut,
   resolveVersionLimits, sessionRevisionCommitVersion, sessionVersionContent, sessionVersionId, versionHistoryEntry, versionKept, versionListLimit,
@@ -92,6 +92,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
   const publicUsage = ({ minute: _minute, minuteCalls: _calls, ...row }: TokenUsageDay & { minute?: string; minuteCalls: number }): TokenUsageDay => ({ ...row });
   const documentAgents = new Map<string, DocumentAgentRecord>();
   const projectAgents = new Map<string, ProjectAgentRecord>();
+  const accountAgents = new Map<string, AccountAgentRecord>();
   const agentCreations = new Map<string, { digest: string; sessionId: string }>();
   const invitations = new Map<string, InvitationRecord>(); // plans/74 W-ID-2, by id
   const identities = new Map<string, UserIdentityRecord>(); // plans/74 linked sign-ins, by identitySub
@@ -1180,6 +1181,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
           dropRequestsWhere((r) => r.userId === id);
           for (const [key, r] of documentAgents) if (r.userId === id || r.createdBy === id) documentAgents.delete(key);
           for (const [key, r] of projectAgents) if (r.createdBy === id) projectAgents.delete(key);
+          for (const [key, r] of accountAgents) if (r.createdBy === id) accountAgents.delete(key);
           for (const key of agentCreations.keys()) if (!projectAgents.has(JSON.parse(key)[0])) agentCreations.delete(key);
           forgetCommentState(id, false);
           return true;
@@ -1209,6 +1211,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
       forgetCommentState(id, true);
       for (const [key, r] of documentAgents) if (r.userId === id || r.createdBy === id) documentAgents.delete(key);
       for (const [key, r] of projectAgents) if (r.createdBy === id) projectAgents.delete(key);
+      for (const [key, r] of accountAgents) if (r.createdBy === id) accountAgents.delete(key);
       for (const key of agentCreations.keys()) if (!projectAgents.has(JSON.parse(key)[0])) agentCreations.delete(key);
       // Invitations hold the email, and an accepted one keeps admitting it, so
       // the rows this account accepted go with it. Other rows for the address
@@ -1939,7 +1942,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     async createDocumentAgent(rec) {
       if (!userById(rec.createdBy) || userById(rec.createdBy)?.disabledAt || !projects.has(rec.projectId) || sessions.get(rec.sessionId)?.deletedAt || sessions.get(rec.sessionId)?.projectId !== rec.projectId
         || documentAgents.has(rec.id) || rec.userId !== rec.createdBy) return false;
-      if ([...documentAgents.values(), ...projectAgents.values()].filter(r => r.createdBy === rec.createdBy && !r.revokedAt && r.expiresAt > rec.createdAt).length >= 16) return false;
+      if ([...documentAgents.values(), ...projectAgents.values(), ...accountAgents.values()].filter(r => r.createdBy === rec.createdBy && !r.revokedAt && r.expiresAt > rec.createdAt).length >= 16) return false;
       if ([...documentAgents.values()].some(r => r.tokenHash === rec.tokenHash)) return false;
       documentAgents.set(rec.id, { ...rec }); return true;
     },
@@ -1953,7 +1956,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     async createProjectAgent(rec) {
       const creator = userById(rec.createdBy);
       if (!creator || creator.disabledAt || !projects.has(rec.projectId) || rec.userId !== rec.createdBy || projectAgents.has(rec.id)) return false;
-      const active = [...documentAgents.values(), ...projectAgents.values()].filter(r => r.createdBy === rec.createdBy && !r.revokedAt && r.expiresAt > rec.createdAt);
+      const active = [...documentAgents.values(), ...projectAgents.values(), ...accountAgents.values()].filter(r => r.createdBy === rec.createdBy && !r.revokedAt && r.expiresAt > rec.createdAt);
       if (active.length >= 16 || [...projectAgents.values()].some(r => r.tokenHash === rec.tokenHash)) return false;
       projectAgents.set(rec.id, { ...rec }); return true;
     },
@@ -1961,6 +1964,17 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     async findProjectAgentByHash(hash) { const rec = [...projectAgents.values()].find(r => r.tokenHash === hash); return rec ? { ...rec } : null; },
     async listProjectAgents(projectId) { return [...projectAgents.values()].filter(r => r.projectId === projectId).map(r => ({ ...r })); },
     async revokeProjectAgent(id, at) { const rec = projectAgents.get(id); if (rec && !rec.revokedAt) rec.revokedAt = at; },
+    async createAccountAgent(rec) {
+      const creator = userById(rec.createdBy);
+      if (!creator || creator.disabledAt || rec.userId !== rec.createdBy || accountAgents.has(rec.id)) return false;
+      const active = [...documentAgents.values(), ...projectAgents.values(), ...accountAgents.values()].filter(r => r.createdBy === rec.createdBy && !r.revokedAt && r.expiresAt > rec.createdAt);
+      if (active.length >= 16 || [...accountAgents.values()].some(r => r.tokenHash === rec.tokenHash)) return false;
+      accountAgents.set(rec.id, { ...rec }); return true;
+    },
+    async getAccountAgent(id) { const rec = accountAgents.get(id); return rec ? { ...rec } : null; },
+    async findAccountAgentByHash(hash) { const rec = [...accountAgents.values()].find(r => r.tokenHash === hash); return rec ? { ...rec } : null; },
+    async listAccountAgents(userId) { return [...accountAgents.values()].filter(r => r.createdBy === userId).map(r => ({ ...r })); },
+    async revokeAccountAgent(id, at) { const rec = accountAgents.get(id); if (rec && !rec.revokedAt) rec.revokedAt = at; },
     async createAgentSession(session, agentId, requestId, digest) {
       const agent = projectAgents.get(agentId), creator = agent && userById(agent.createdBy);
       if (!agent || agent.revokedAt || agent.expiresAt <= new Date().toISOString() || agent.role !== 'editor' || !creator || creator.disabledAt

@@ -5,11 +5,17 @@ import { IncomingMessage, type ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import { Writable } from 'node:stream';
 import type { createRouter } from '../api/router.ts';
-import type { ProjectAgentRecord, UserRecord } from '../store/types.ts';
+import type { AccountAgentRecord, ProjectAgentRecord, UserRecord } from '../store/types.ts';
 
 export interface AgentSessionCreation { agentId: string; requestId: string; digest: string; sessionId: string }
-export type ProjectRequestRunner = (user: UserRecord, method: 'GET' | 'POST' | 'PUT', path: string,
-  body?: Record<string, unknown> | Buffer, creation?: AgentSessionCreation, agent?: ProjectAgentRecord) => Promise<Record<string, unknown>>;
+/** The invitation a delegated request runs under: one project's, or a person's whole account. */
+export type DelegatingAgent = ProjectAgentRecord | AccountAgentRecord;
+export type ProjectRequestRunner = (user: UserRecord, method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string,
+  body?: Record<string, unknown> | Buffer, creation?: AgentSessionCreation, agent?: DelegatingAgent) => Promise<Record<string, unknown>>;
+
+/** What a delegated route wrote: for tools that return a file or read a response header. */
+export type DelegatedAnswerRunner = (user: UserRecord, method: string, path: string, body: Record<string, unknown> | undefined,
+  agent: DelegatingAgent, headers?: Record<string, string>) => Promise<{ status: number; bytes: Buffer; header(name: string): unknown }>;
 
 export class ResponseCapture extends Writable {
   statusCode = 200;
@@ -29,30 +35,38 @@ export class ResponseCapture extends Writable {
 }
 
 export function createProjectRequests(router: ReturnType<typeof createRouter>) {
-  const context = new AsyncLocalStorage<ProjectAgentRecord>();
-  const principals = new WeakMap<IncomingMessage, { userId: string; creation?: AgentSessionCreation; agent?: ProjectAgentRecord }>();
-  const run: ProjectRequestRunner = async (user, method, path, body, creation, agent) => {
+  const context = new AsyncLocalStorage<DelegatingAgent>();
+  const principals = new WeakMap<IncomingMessage, { userId: string; creation?: AgentSessionCreation; agent?: DelegatingAgent }>();
+  /** Run one route as `user` and hand back what it wrote, whatever its status or type. */
+  const dispatch = async (user: UserRecord, method: string, path: string, body: Record<string, unknown> | Buffer | undefined,
+    creation: AgentSessionCreation | undefined, agent: DelegatingAgent | undefined, headers: Record<string, string> = {}) => {
     const req = new IncomingMessage(new Socket()); req.method = method; req.url = path;
     const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body ? JSON.stringify(body) : '');
-    req.headers = { 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json', 'content-length': String(bytes.length) };
+    req.headers = { ...headers, 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json', 'content-length': String(bytes.length) };
     req.push(bytes); req.push(null);
     principals.set(req, { userId: user.id, ...(creation ? { creation } : {}), ...(agent ? { agent } : {}) });
     const res = new ResponseCapture();
     const completed = new Promise<void>((resolve, reject) => { res.once('finish', resolve); res.once('error', reject); });
     void completed.catch(() => {});
     try {
-      const dispatch = () => router.dispatch(req, res as unknown as ServerResponse);
-      const route = await (agent ? context.run(agent, dispatch) : dispatch());
+      const run = () => router.dispatch(req, res as unknown as ServerResponse);
+      const route = await (agent ? context.run(agent, run) : run());
       if (!route) throw new Error('PROJECT_TOOL_UNAVAILABLE');
       await completed;
-      const text = Buffer.concat(res.chunks).toString('utf8');
-      const value = text ? JSON.parse(text) as Record<string, unknown> : { ok: true };
-      if (res.statusCode >= 400) {
-        const error = value.error as { code?: string; message?: string } | undefined;
-        throw Object.assign(new Error(error?.code ?? 'PROJECT_REQUEST_FAILED'), { detail: error?.message, status: res.statusCode });
-      }
-      return value;
+      return { status: res.statusCode, bytes: Buffer.concat(res.chunks), header: (name: string) => res.getHeader(name) };
     } finally { principals.delete(req); req.destroy(); res.destroy(); }
   };
-  return { run, attribution: () => context.getStore(), principal: (req: IncomingMessage) => principals.get(req) };
+  const run: ProjectRequestRunner = async (user, method, path, body, creation, agent) => {
+    const answer = await dispatch(user, method, path, body, creation, agent);
+    const text = answer.bytes.toString('utf8');
+    const value = text ? JSON.parse(text) as Record<string, unknown> : { ok: true };
+    if (answer.status >= 400) {
+      const error = value.error as { code?: string; message?: string } | undefined;
+      throw Object.assign(new Error(error?.code ?? 'PROJECT_REQUEST_FAILED'), { detail: error?.message, status: answer.status });
+    }
+    return value;
+  };
+  /** The same delegated dispatch, for a caller that reads the status, the bytes and the headers itself. */
+  const answer: DelegatedAnswerRunner = (user, method, path, body, agent, headers) => dispatch(user, method, path, body, undefined, agent, headers);
+  return { run, answer, attribution: () => context.getStore(), principal: (req: IncomingMessage) => principals.get(req) };
 }

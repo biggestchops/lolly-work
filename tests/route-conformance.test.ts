@@ -169,6 +169,7 @@ const UNDECLARED = [
   'GET /api/v1/policy/tools',
   'GET /api/v1/projects',
   'GET /api/v1/projects/:id/agents',
+  'GET /api/v1/me/agents',
   'GET /api/v1/projects/:id/files',
   'GET /api/v1/projects/:id/files/:fileId',
   'GET /api/v1/projects/:id/folders',
