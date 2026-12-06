@@ -10,13 +10,20 @@
 
 /** Formats the render plane produces without a worker (jsdom SVG + resvg PNG). */
 export const RENDER_TIER = ['svg', 'png'] as const;
-export type RenderFormat = (typeof RENDER_TIER)[number];
+export type TierFormat = (typeof RENDER_TIER)[number];
 
 /** What a Chromium worker adds (plans/22 §6.3): its /rasterise already produces
  *  jpeg + pdf, and the engine's C2PA writer embeds in both containers. 'jpeg' is
  *  normalised to 'jpg' at the gate. webp/tiff/cmyk-pdf stay deferred until the
  *  shell-export path proves them. */
 export const WORKER_RASTER_FORMATS = ['jpg', 'pdf'] as const;
+export type RasterFormat = (typeof WORKER_RASTER_FORMATS)[number];
+
+/** Bounded motion formats exported by the Chromium render worker. */
+export const WORKER_MOTION_FORMATS = ['mp4', 'webm'] as const;
+export type MotionFormat = (typeof WORKER_MOTION_FORMATS)[number];
+
+export type RenderFormat = TierFormat | RasterFormat | MotionFormat;
 
 export interface RenderCapabilities {
   /** Server-renderable formats. Deployment-scoped - the same for every caller. */
@@ -33,7 +40,7 @@ export interface RenderCapabilities {
  *  policyVersion ETag) with no further wiring. */
 export function renderCapabilities(workerConfigured: boolean): RenderCapabilities {
   return {
-    formats: workerConfigured ? [...RENDER_TIER, ...WORKER_RASTER_FORMATS] : [...RENDER_TIER],
+    formats: workerConfigured ? [...RENDER_TIER, ...WORKER_RASTER_FORMATS, ...WORKER_MOTION_FORMATS] : [...RENDER_TIER],
     hookedTools: workerConfigured,
   };
 }
@@ -57,6 +64,8 @@ export function isSvgTemplate(template: unknown): boolean {
 /** What a loaded tool declares that decides where, and whether, it renders. */
 export interface ToolRenderFacts {
   formats: string[];
+  export?: { formats?: string[] };
+  motion?: boolean;
   /** The tool ships hooks (a hooks.js the engine loaded). */
   hooks: boolean;
   /** The template is SVG (isSvgTemplate), which the in-process path exports. */
@@ -82,17 +91,24 @@ export function toolServerFormats(
   tool: ToolRenderFacts,
   deployment: { caps: RenderCapabilities; allowHooksInFastPath: boolean; tokens: boolean },
 ): ToolServerFormats {
-  const formats = [...new Set(tool.formats.map(format => format.toLowerCase() === 'jpeg' ? 'jpg' : format.toLowerCase()))];
+  const rawFormats = [
+    ...tool.formats,
+    ...(tool.export?.formats ?? []),
+    ...(tool.motion ? WORKER_MOTION_FORMATS : []),
+  ];
+  const formats = [...new Set(rawFormats.map(format => format.toLowerCase() === 'jpeg' ? 'jpg' : format.toLowerCase()))];
   const all = (code: string, reason: string): ToolServerFormats => ({ renderer: null, formats: [], unavailable: formats.map(format => ({ format, code, reason })) });
   const hooked = tool.hooks && !deployment.allowHooksInFastPath;
   if (hooked && !deployment.caps.hookedTools) {
     return all('HOOKED_TOOL_NEEDS_CHROMIUM', 'This tool runs scripts that need the Chromium render worker, and this deployment does not run one.');
   }
+  const motionOnly = formats.length > 0 && formats.every(format => (WORKER_MOTION_FORMATS as readonly string[]).includes(format));
   // A hook-less template with no <svg> lays out HTML, so it renders in the worker
   // when there is one. A hooked tool's hooks may write the SVG themselves.
   const htmlLayout = !tool.hooks && !tool.svgTemplate;
-  const browserNeeded = hooked || (htmlLayout && deployment.caps.hookedTools);
+  const browserNeeded = hooked || ((htmlLayout || motionOnly) && deployment.caps.hookedTools);
   if (!browserNeeded) {
+    if (motionOnly) return all('WORKER_NOT_CONFIGURED', 'This format needs the Chromium render worker, and this deployment does not run one.');
     const host = new Set<string>([...IN_PROCESS_HOST_APIS, ...(deployment.tokens ? ['tokens'] : [])]);
     const unmet = (tool.requires ?? []).filter(api => !host.has(api));
     if (unmet.length) return all('TOOL_REQUIRES_UNMET', `Server rendering needs host APIs this deployment does not provide: ${unmet.join(', ')}.`);
@@ -103,8 +119,9 @@ export function toolServerFormats(
   const unavailable: UnavailableFormat[] = [];
   for (const format of formats) {
     if (deployment.caps.formats.includes(format)) available.push(format);
-    else if ((WORKER_RASTER_FORMATS as readonly string[]).includes(format)) unavailable.push({ format, code: 'WORKER_NOT_CONFIGURED', reason: 'This format needs the Chromium render worker, and this deployment does not run one.' });
-    else unavailable.push({ format, code: 'UNSUPPORTED_FORMAT', reason: 'This deployment does not produce this format on the server. The web app can still export it.' });
+    else if ((WORKER_RASTER_FORMATS as readonly string[]).includes(format) || (WORKER_MOTION_FORMATS as readonly string[]).includes(format)) {
+      unavailable.push({ format, code: 'WORKER_NOT_CONFIGURED', reason: 'This format needs the Chromium render worker, and this deployment does not run one.' });
+    } else unavailable.push({ format, code: 'UNSUPPORTED_FORMAT', reason: 'This deployment does not produce this format on the server. The web app can still export it.' });
   }
   return { renderer: browserNeeded ? 'chromium-worker' : 'work-jsdom', formats: available, unavailable };
 }

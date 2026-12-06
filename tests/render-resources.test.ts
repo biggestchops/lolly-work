@@ -15,16 +15,20 @@ const spec = parseRenderSpec({ toolId: 'card', format: 'svg', inputs: { title: '
 const result = { bytes: Buffer.from('<svg/>'), mime: 'image/svg+xml', cacheKey: 'render-key', evidence: evidenceFixture(Buffer.from('<svg/>')) };
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('the motion engine profile does not imply a governed Work video capability', async () => {
+test('the motion production profile is admitted for mp4 and webm and refuses non-motion bytes', async () => {
   const { parseProductionRequest } = await import('../server/src/render/production.ts');
   const { collectWorkProduction } = await import('../server/src/render/production-collect.ts');
   const contract = { profile: 'lolly/production-motion-v1' as const, id: 'movie', revision: '1', format: 'webm' as const, width: 320, height: 320, requirements: [],
     motion: { seconds: 1, secondsTolerance: .01, fps: 24, fpsTolerance: .1, frameCount: 24, timestampTolerance: .01, audio: false } };
-  assert.throws(() => parseProductionRequest({ contract }), /Invalid production contract/);
-  assert.throws(() => parseRenderSpec({ toolId: 'design', format: 'webm', production: { contract } }));
-  const facts = await collectWorkProduction(new Uint8Array(), contract);
-  assert.equal(facts.readable, undefined);
-  assert.deepEqual(facts.limitations, ['production-profile-unavailable-in-work']);
+  const parsed = parseProductionRequest({ contract });
+  assert.equal(parsed?.contract.profile, 'lolly/production-motion-v1');
+  const spec = parseRenderSpec({ toolId: 'design', format: 'webm', production: { contract } });
+  assert.equal(spec.format, 'webm');
+  const emptyFacts = await collectWorkProduction(new Uint8Array(), contract);
+  assert.ok(emptyFacts.limitations.includes('motion-byte-budget'));
+  const badFacts = await collectWorkProduction(new Uint8Array([1, 2, 3, 4]), contract);
+  assert.equal(badFacts.readable, false);
+  assert.ok(badFacts.limitations.includes('unsupported-motion-container'));
 });
 
 test('a cancelled uncooperative executor retains capacity until physical completion', async (t) => {

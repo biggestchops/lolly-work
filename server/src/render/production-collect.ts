@@ -1,9 +1,11 @@
 import type { ProductionCollector } from '@lolly/engine/production/types';
 import { productionApi } from './production.ts';
 import { collectWorkPdf } from './production-pdf.ts';
+import { collectWorkMotion } from './production-motion.ts';
 interface XmlNode { localName: string; namespaceURI: string | null; id: string; textContent: string | null; outerHTML: string; getAttribute(key: string): string | null; getAttributeNS(ns: string, key: string): string | null; getElementsByTagName(tag: string): ArrayLike<XmlNode> }
 export const collectWorkProduction: ProductionCollector = async (bytes, contract, signal) => {
   signal?.throwIfAborted();
+  if (contract.profile === 'lolly/production-motion-v1') return collectWorkMotion(bytes, contract, signal);
   if (contract.profile !== 'lolly/production-still-v1') return { limitations: ['production-profile-unavailable-in-work'] };
   const format = productionApi.productionFormat(bytes);
   if (bytes.length > 32 * 1024 * 1024) return { limitations: ['artifact-byte-budget-exceeded'] };

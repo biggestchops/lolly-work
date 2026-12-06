@@ -14,6 +14,9 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { hmac, macEquals, canonicalJson, sha256Hex } from '../lib/crypto.ts';
 import { serviceUrl } from '../lib/service-url.ts';
 
+export const MOTION_MAX_BYTES = 32 * 1024 * 1024;
+export const MOTION_MAX_DURATION_SEC = 120;
+
 export interface WorkerConfig {
   url: string; secret: string; timeoutMs: number; requireHttps?: boolean;
   /** Set when render.worker.dispatch is "pull": render and raster jobs then
@@ -22,6 +25,8 @@ export interface WorkerConfig {
   /** Push only: how long, in milliseconds, a job keeps trying a worker it cannot
    *  connect to before it fails as RENDER_BUSY. Default WORKER_CONNECT_RETRY_MS. */
   connectRetryMs?: number;
+  /** Optional direct motion renderer override for tests or custom adapters. */
+  renderMotion?: (job: MotionWorkerJob, opts?: WorkerCallOpts & { onEvidence?: (evidence: WorkerEvidence) => void }) => Promise<MotionResult>;
 }
 
 /** How long a push job keeps trying a worker that refuses connections. A worker
@@ -79,10 +84,15 @@ export interface WorkerJob {
   /** Policy-baked locked values, applied OVER the query by the worker so a locked
    *  input renders its policy value regardless of what the caller supplied. */
   overrides: Record<string, unknown>;
-  format: 'svg';
+  format?: 'svg' | 'mp4' | 'webm';
+  watermark?: boolean;
+  maxDurationSec?: number;
   /** Server-built profile (never caller params) for bindToProfile resolution. */
   profile: unknown;
 }
+
+export type MotionWorkerJob = Omit<WorkerJob, 'format'> & { format: 'mp4' | 'webm' };
+export interface MotionResult { bytes: Uint8Array; mime: 'video/mp4' | 'video/webm' }
 
 /** Rasterise-an-SVG job: the plane hands the worker a FINISHED svg (already
  *  watermarked + provenance-islanded) and asks for pixel/vector-print bytes in
@@ -302,7 +312,7 @@ export async function renderViaWorker(
 ): Promise<string> {
   opts.signal?.throwIfAborted();
   try {
-    const { payload, reply } = await exchange(cfg, '/render', job as unknown as Record<string, unknown>, opts, boundedWorkerText);
+    const { payload, reply } = await exchange(cfg, '/render', job as unknown as Record<string, unknown>, opts, res => boundedWorkerText(res, 40 * 1024 * 1024));
     if (reply.status < 200 || reply.status > 299) throw replyError(reply, 'job');
     const responseText = reply.body;
     if (Buffer.byteLength(responseText) > 40 * 1024 * 1024) throw new WorkerError('Worker response exceeds its byte budget', 502);
@@ -359,8 +369,93 @@ export async function rasteriseViaWorker(
   }
 }
 
-async function boundedWorkerText(response: Response): Promise<string> {
-  const limit = 40 * 1024 * 1024, reader = response.body?.getReader();
+/**
+ * Render a bounded motion clip (`mp4` or `webm`) via `/render` on the worker,
+ * verifying `x-lw-output-sig` and enforcing the 32 MiB byte ceiling.
+ */
+export async function renderMotion(
+  cfg: WorkerConfig,
+  job: MotionWorkerJob,
+  opts: WorkerCallOpts & { onEvidence?: (evidence: WorkerEvidence) => void } = {},
+): Promise<MotionResult> {
+  opts.signal?.throwIfAborted();
+  if (job.format !== 'mp4' && job.format !== 'webm') {
+    throw new WorkerError(`unsupported motion format: ${String(job.format)}`, 400);
+  }
+  const maxDurationSec = job.maxDurationSec ?? MOTION_MAX_DURATION_SEC;
+  if (!Number.isFinite(maxDurationSec) || maxDurationSec <= 0 || maxDurationSec > MOTION_MAX_DURATION_SEC) {
+    throw new WorkerError('maxDurationSec must be greater than 0 and at most 120', 400);
+  }
+  if (cfg.renderMotion) {
+    const out = await cfg.renderMotion({ ...job, maxDurationSec }, opts);
+    opts.signal?.throwIfAborted();
+    if (out.bytes.byteLength === 0 || out.bytes.byteLength > MOTION_MAX_BYTES) {
+      throw new WorkerError('Motion output exceeds its 32 MiB byte budget', 502);
+    }
+    return out;
+  }
+  const expectedMime = job.format === 'mp4' ? 'video/mp4' : 'video/webm';
+  try {
+    const { payload, reply } = await exchange(
+      cfg,
+      '/render',
+      { ...job, maxDurationSec } as unknown as Record<string, unknown>,
+      opts,
+      res => boundedWorkerText(res, 48 * 1024 * 1024),
+    );
+    if (reply.status < 200 || reply.status > 299) throw replyError(reply, 'motion job');
+    const responseText = reply.body;
+    if (Buffer.byteLength(responseText) > 48 * 1024 * 1024) throw new WorkerError('Worker response exceeds its byte budget', 502);
+    if (!verifyBody(responseText, cfg.secret, reply.outputSig ?? '')) {
+      throw new WorkerError('Worker output signature is missing or invalid', 502);
+    }
+    const out = JSON.parse(responseText) as {
+      bytesB64?: unknown;
+      mime?: unknown;
+      outputSha256?: unknown;
+      brandRevision?: unknown;
+      evidence?: WorkerEvidence;
+    } | null;
+    opts.signal?.throwIfAborted();
+    if (!out || typeof out.bytesB64 !== 'string' || !out.bytesB64.length
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(out.bytesB64)
+      || out.mime !== expectedMime) {
+      throw new WorkerError('render worker returned invalid motion bytes', 502);
+    }
+    const bytes = new Uint8Array(Buffer.from(out.bytesB64, 'base64'));
+    if (bytes.byteLength === 0 || bytes.byteLength > MOTION_MAX_BYTES) {
+      throw new WorkerError('Motion output exceeds its 32 MiB byte budget', 502);
+    }
+    const digest = sha256Hex(bytes);
+    if (out.outputSha256 !== undefined && out.outputSha256 !== digest) {
+      throw new WorkerError('Worker motion output digest does not match decoded bytes', 502);
+    }
+    if (job.brandRevision && out.brandRevision !== job.brandRevision) {
+      throw new WorkerError('The render worker did not confirm the selected design-system revision. Upgrade the worker and point it at this instance.', 502);
+    }
+    if (job.evidence) {
+      const e = out.evidence;
+      if (!e || e.version !== 1 || e.requestSha256 !== sha256Hex(payload) || e.outputSha256 !== digest
+        || !Array.isArray(e.resources) || e.resources.length > 256 || !Array.isArray(e.limitations)
+        || e.resources.some(r => typeof r.url !== 'string' || !/^[a-f0-9]{64}$/.test(r.sha256) || !Number.isSafeInteger(r.size) || r.size < 0)) {
+        throw new WorkerError('Worker evidence does not bind this request and output', 502);
+      }
+      if (e.inputs !== undefined && (!e.inputs || typeof e.inputs !== 'object' || Array.isArray(e.inputs)
+        || Object.keys(e.inputs).length > 128 || Object.entries(e.inputs).some(([id, hash]) => !job.inputIds?.includes(id) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)))) {
+        throw new WorkerError('Worker input observations are invalid', 502);
+      }
+      opts.onEvidence?.(e);
+    }
+    return { bytes, mime: expectedMime };
+  } catch (e) {
+    opts.signal?.throwIfAborted();
+    if (e instanceof WorkerError) throw e;
+    throw new WorkerError(`render worker unreachable: ${(e as Error).message}`, 502);
+  }
+}
+
+async function boundedWorkerText(response: Response, limit: number): Promise<string> {
+  const reader = response.body?.getReader();
   if (!reader) throw new WorkerError('Worker response body is missing', 502);
   const chunks: Uint8Array[] = []; let size = 0;
   try {

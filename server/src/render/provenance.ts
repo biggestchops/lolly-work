@@ -11,6 +11,8 @@
  * copying and are readable by exiftool/`pngcheck`-class tooling.
  */
 
+import type { EngineApi, VideoProvenanceTags } from './contract.ts';
+
 export interface ProvenanceIngredient {
   /** Human name of the asset ("Summit Logo"). */
   title: string;
@@ -130,4 +132,26 @@ export function readPngProvenance(png: Uint8Array): ProvenanceDoc | null {
     at += 12 + len;
   }
   return null;
+}
+
+export function videoProvenanceTagsFor(toolId: string, baseUrl: string, doc?: ProvenanceDoc): VideoProvenanceTags {
+  const source = String(baseUrl ?? '').trim();
+  return {
+    title: toolId,
+    artist: '',
+    date: '',
+    comment: doc ? JSON.stringify(doc) : source,
+    encoder: source ? `lolly-work (${source})` : 'lolly-work',
+    encodedBy: source,
+    publisher: source,
+  };
+}
+
+export function embedVideoProvenance(
+  engine: Pick<EngineApi, 'embedMp4Meta' | 'embedWebmMeta'>,
+  bytes: Uint8Array,
+  format: 'mp4' | 'webm',
+  tags: VideoProvenanceTags,
+): Uint8Array {
+  return format === 'mp4' ? engine.embedMp4Meta(bytes, tags) : engine.embedWebmMeta(bytes, tags);
 }

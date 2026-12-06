@@ -1,4 +1,5 @@
 import { parseProductionRequest, type ProductionRequest } from '../render/production.ts';
+import { RENDER_TIER, WORKER_MOTION_FORMATS, WORKER_RASTER_FORMATS } from '../render/capabilities.ts';
 import { canonicalJson, randomId, sha256Hex } from '../lib/crypto.ts';
 import { RenderResourceError, type RenderRecord, type RenderSpec } from './types.ts';
 import { parseOutputVerification, type OutputVerification } from '../render/output-inspection.ts';
@@ -49,7 +50,7 @@ export function parseRenderSpec(value: unknown): RenderSpec {
   if (typeof body.toolId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,127}$/.test(body.toolId)) invalid('valid toolId required');
   if (typeof body.format !== 'string') invalid('format required');
   const format = body.format.toLowerCase() === 'jpeg' ? 'jpg' : body.format.toLowerCase();
-  if (!['svg', 'png', 'jpg', 'pdf'].includes(format)) invalid('unsupported render format');
+  if (!([...RENDER_TIER, ...WORKER_RASTER_FORMATS, ...WORKER_MOTION_FORMATS] as string[]).includes(format)) invalid('unsupported render format');
   const inputs = body.inputs === undefined ? {} : body.inputs;
   if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) invalid('inputs must be an object');
   checkInputs(inputs);

@@ -396,7 +396,7 @@ test('a configured worker widens discovery, and its live readiness reaches the c
     const address = worker.address();
     const srv = await makeServer({ render: { worker: { url: `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`, timeoutMs: 5000 } } }, [GOVERNED, COVERT], { renderWorker: 'worker-secret' });
     const body = await json(await fetch(`${srv.base}/api/v1/discovery`));
-    assert.deepEqual(body.render.formats, ['svg', 'png', 'jpg', 'pdf']);
+    assert.deepEqual(body.render.formats, ['svg', 'png', 'jpg', 'pdf', 'mp4', 'webm']);
     assert.deepEqual(body.unavailable, []);
     const headers = await login(srv.base, 'admin@test');
     const me = await json(await fetch(`${srv.base}/api/v1/discovery/me`, { headers }));

@@ -717,7 +717,7 @@ test('(k) org_config advertises render capability truthfully, intersects per-too
   const workeredOc = await (await fetch(`${workered.base}/api/v1/org-config`, { headers: { cookie: workeredCookie } })).json() as { render: { formats: string[]; hookedTools: boolean }; policyVersion: string };
   assert.equal(lightOc.render.hookedTools, false);
   assert.equal(workeredOc.render.hookedTools, true, 'a configured worker is advertised');
-  assert.deepEqual(workeredOc.render.formats, ['svg', 'png', 'jpg', 'pdf'],
+  assert.deepEqual(workeredOc.render.formats, ['svg', 'png', 'jpg', 'pdf', 'mp4', 'webm'],
     'a worker widens the advertised tier (plans/22 §6.3) with no extra wiring');
   assert.notEqual(lightOc.policyVersion, workeredOc.policyVersion, 'the capability block is a policyVersion term');
 });
