@@ -18,13 +18,15 @@
  *
  * Pure: no DOM, no clock, no network, no filesystem, no randomness.
  */
+import type { TextReportBuilder } from './export-text-report.ts';
 import { unzlibSync, zlibSync } from 'fflate';
 
-import { paddingArea, pictureRect, type DesignDrawPage, type DrawArea, type DrawBox, type DrawFinding, type DrawOp, type DrawPaint, type DrawPicture, type DrawShape, type DrawShapeOp, type DrawStop, type DrawStroke } from './design-draw.ts';
+import { paddingArea, pictureRect, pictureTile, type DesignDrawPage, type DrawArea, type DrawBox, type DrawFinding, type DrawOp, type DrawPaint, type DrawPicture, type DrawShape, type DrawShapeOp, type DrawStop, type DrawStroke } from './design-draw.ts';
 import type { Contour } from './geom/path.ts';
 import { outlineAreaContour, strokeCentreArea, strokeRing, strokeRingContours } from './design-stroke.ts';
 import { unfilterPng } from './png-unfilter.ts';
 import { parseSvgPath } from './svg-path.ts';
+import { buildDesignPdfStructure, pdfMarkedContentClose, pdfMarkedContentOpen, planPdfStructure, type PdfStructureV1 } from './pdf-structure.ts';
 
 /** One page to write: its operations, the bytes of the pictures they use, and where they land in points. */
 export interface DesignPdfPage {
@@ -36,8 +38,20 @@ export interface DesignPdfPage {
   artwork?: DrawBox;
 }
 
-/** The document information dictionary. */
-export interface DesignPdfInfo { title?: string; author?: string; subject?: string; keywords?: string; creator?: string }
+/** The document information dictionary and optional writer controls. */
+export interface DesignPdfInfo {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  /** Emit invisible searchable text behind outlined runs (plan 383). Default true. */
+  hiddenText?: boolean;
+  /** Primary document language tag for structure tagging (plan 383 M8). */
+  lang?: string;
+  /** Explicit PDF structure tree input, or `false` to emit an untagged PDF (plan 383 M8). */
+  structure?: PdfStructureV1 | false;
+}
 
 const enc = new TextEncoder();
 
@@ -48,12 +62,17 @@ function n(v: number): string {
   return Object.is(r, -0) || r === 0 ? '0' : String(r);
 }
 
-/** A text string: literal when plain ASCII, otherwise UTF-16BE with its byte order mark. */
-function pdfText(s: string): string {
-  if (/^[\x20-\x7e]*$/.test(s)) return `(${s.replace(/[\\()]/g, (c) => `\\${c}`)})`;
+/** UTF-16BE hex string with BOM for PDF ActualText / Unicode metadata. */
+function pdfUtf16Hex(s: string): string {
   let hex = 'FEFF';
   for (let i = 0; i < s.length; i++) hex += s.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
   return `<${hex}>`;
+}
+
+/** A text string: literal when plain ASCII, otherwise UTF-16BE with its byte order mark. */
+function pdfText(s: string): string {
+  if (/^[\x20-\x7e]*$/.test(s)) return `(${s.replace(/[\\()]/g, (c) => `\\${c}`)})`;
+  return pdfUtf16Hex(s);
 }
 
 function rgb(hex: string): [number, number, number] {
@@ -106,13 +125,14 @@ class Resources {
   readonly gs = new Map<string, string>();
   readonly xobject = new Map<string, number>();
   readonly shading = new Map<string, number>();
+  readonly font = new Map<string, number>();
   private keys = new Map<string, string>();
-  name(kind: 'gs' | 'xobject' | 'shading', key: string, make: () => string | number): string {
+  name(kind: 'gs' | 'xobject' | 'shading' | 'font', key: string, make: () => string | number): string {
     const k = `${kind}\u0000${key}`;
     const known = this.keys.get(k);
     if (known) return known;
-    const prefix = kind === 'gs' ? 'G' : kind === 'xobject' ? 'X' : 'S';
-    const table = kind === 'gs' ? this.gs : kind === 'xobject' ? this.xobject : this.shading;
+    const prefix = kind === 'gs' ? 'G' : kind === 'xobject' ? 'X' : kind === 'shading' ? 'S' : 'F';
+    const table = kind === 'gs' ? this.gs : kind === 'xobject' ? this.xobject : kind === 'shading' ? this.shading : this.font;
     const name = `${prefix}${table.size}`;
     (table as Map<string, string | number>).set(name, make());
     this.keys.set(k, name);
@@ -121,7 +141,7 @@ class Resources {
   dict(): string {
     const part = (label: string, table: Map<string, string | number>) => (table.size
       ? ` /${label} << ${[...table].map(([k, v]) => `/${k} ${typeof v === 'number' ? `${v} 0 R` : v}`).join(' ')} >>` : '');
-    return `<<${part('ExtGState', this.gs)}${part('XObject', this.xobject)}${part('Shading', this.shading)} >>`;
+    return `<<${part('ExtGState', this.gs)}${part('XObject', this.xobject)}${part('Shading', this.shading)}${part('Font', this.font)} >>`;
   }
 }
 
@@ -188,6 +208,25 @@ const BLEND: Record<string, string> = {
   hue: 'Hue', saturation: 'Saturation', color: 'Color', luminosity: 'Luminosity',
 };
 
+/** The most repeats of one tiled picture this writer places; a finer tile goes to a writer that has patterns. */
+const PDF_MAX_TILE_REPEATS = 2500;
+
+/** The box of every repeat of a tiled picture that touches its area, in page coordinates. */
+function tileRepeats(picture: DrawPicture, natural: { width: number; height: number }): DrawBox[] {
+  const t = pictureTile(picture, natural), a = picture.area, r = t.rect;
+  if (!(r.w > 0) || !(r.h > 0)) return [];
+  const span = (from: number, size: number, lo: number, hi: number, repeat: boolean): number[] => {
+    if (!repeat) return from + size > lo && from < hi ? [from] : [];
+    const out: number[] = [];
+    const first = from - Math.ceil((from - lo) / size) * size;
+    for (let at = first; at < hi && out.length <= PDF_MAX_TILE_REPEATS; at += size) out.push(at);
+    return out;
+  };
+  const xs = span(r.x, r.w, a.x, a.x + a.w, t.repeatX), ys = span(r.y, r.h, a.y, a.y + a.h, t.repeatY);
+  if (xs.length * ys.length > PDF_MAX_TILE_REPEATS) return new Array<DrawBox>(PDF_MAX_TILE_REPEATS + 1).fill(r);
+  return ys.flatMap((y) => xs.map((x) => ({ x, y, w: r.w, h: r.h })));
+}
+
 /** The features of a compiled page that PDF cannot carry without rasterising; none means the page writes as vectors. */
 export function designDrawPdfFindings(page: DesignDrawPage, pictures: ReadonlyMap<string, { bytes: Uint8Array; mime: string }>): DrawFinding[] {
   const out: DrawFinding[] = [];
@@ -198,6 +237,10 @@ export function designDrawPdfFindings(page: DesignDrawPage, pictures: ReadonlyMa
     if (op.words?.layout?.lines.some((line, l) => line.runs.some((run, r) => run.text.trim() && !op.words!.outlines?.[l]?.[r]))) {
       out.push({ id: op.id, feature: 'pdf-live-text' });
     }
+    // Gradient words whose block was never laid out have no ramp to write.
+    if (op.words?.gradient && !(op.words.paint && op.words.block)) out.push({ id: op.id, feature: 'pdf-text-paint' });
+    // A tiled picture is written as one placement per repeat, up to a ceiling.
+    if (op.picture?.tile && op.picture.natural && tileRepeats(op.picture, op.picture.natural).length > PDF_MAX_TILE_REPEATS) out.push({ id: op.id, feature: 'pdf-image-tile' });
     if (op.picture) {
       const picture = pictures.get(op.picture.ref);
       if (!picture || !op.picture.natural || !pdfImage(picture.bytes, picture.mime)) out.push({ id: op.id, feature: 'pdf-image-format' });
@@ -320,11 +363,35 @@ function stopsFunction(stops: readonly DrawStop[], value: (s: DrawStop) => numbe
  * its artwork box; a page with findings (see `designDrawPdfFindings`) draws what it can
  * and leaves the rest out, so a caller checks the findings first.
  */
-export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfInfo = {}): Uint8Array {
+export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfInfo = {}, textReport?: TextReportBuilder): Uint8Array {
   const objects = new PdfObjects();
   const catalog = objects.reserve(), pagesNum = objects.reserve();
   const kids: number[] = [];
   const images = new Map<Uint8Array, number>();
+  const emitHidden = info.hiddenText !== false;
+  const structureInput = info.structure === false
+    ? null
+    : info.structure ?? buildDesignPdfStructure(pages.map((p) => p.page), { lang: info.lang || 'en', title: info.title });
+  const structPlan = info.structure === false ? null : planPdfStructure(structureInput);
+  const tagged = Boolean(structPlan?.tagged && structPlan.pages.length === pages.length);
+  if (tagged) textReport?.setTagged?.(true);
+  else if (info.structure === false) textReport?.setTagged?.(false, 'structure tagging was disabled for this export');
+  else textReport?.setTagged?.(false, structPlan?.untaggedReason ?? 'page structure did not match rendered pages');
+  const pageStructElems: number[][] = [];
+  const allStructElems: number[] = [];
+  const structRootNum = tagged ? objects.reserve() : null;
+  const docElemNum = tagged ? objects.reserve() : null;
+  const parentTreeNum = tagged ? objects.reserve() : null;
+  let hiddenFontNum: number | null = null;
+  const hiddenFontObj = (): number => {
+    if (hiddenFontNum !== null) return hiddenFontNum;
+    const proc = objects.reserve();
+    objects.flate(proc, '', '1000 0 0 -200 1000 800 d1\n');
+    hiddenFontNum = objects.reserve();
+    objects.put(hiddenFontNum,
+      `<< /Type /Font /Subtype /Type3 /FontBBox [0 -200 1000 800] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a ${proc} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>`);
+    return hiddenFontNum;
+  };
 
   const imageObject = (picture: { bytes: Uint8Array; mime: string }): number | null => {
     const known = images.get(picture.bytes);
@@ -343,8 +410,9 @@ export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfIn
     return num;
   };
 
-  for (const item of pages) {
+  for (const [pageIndex, item] of pages.entries()) {
     const { page } = item;
+    const pageMark = tagged ? structPlan!.pages[pageIndex]! : null;
     const pageRes = new Resources();
     // The resources the drawing being written names: the page's, or a group's while its body is written.
     let res = pageRes;
@@ -457,6 +525,12 @@ export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfIn
       const num = bytes && picture.natural ? imageObject(bytes) : null;
       if (!num || !picture.natural) return '';
       const name = res.name('xobject', `i ${num}`, () => num);
+      if (picture.tile) {
+        // One placement per repeat, clipped to the area the picture fills and to the box.
+        const a = picture.area;
+        const draws = tileRepeats(picture, picture.natural).map((r) => `q ${n(r.w)} 0 0 ${n(-r.h)} ${n(r.x)} ${n(r.y + r.h)} cm /${name} Do Q\n`).join('');
+        return `q\n${picture.clip ? clipTo(picture.clip) : ''}${n(a.x)} ${n(a.y)} ${n(a.w)} ${n(a.h)} re W n\n${draws}Q\n`;
+      }
       const r = pictureRect(picture, picture.natural);
       const square = picture.element.shape.kind === 'rect' && picture.element.shape.radius === 0;
       const own = picture.clip && square && picture.zoom >= 1 ? '' : clipTo(picture.element);
@@ -476,6 +550,14 @@ export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfIn
       for (const [li, line] of layout.lines.entries()) {
         for (const [ri, run] of line.runs.entries()) {
           const d = words.outlines?.[li]?.[ri];
+          if (d && run.text.trim()) textReport?.add({ asked: run.face.family, drawn: run.face.family, how: 'outlined' });
+          if (emitHidden && run.text.trim()) {
+            const runSize = Math.max(1, (layout.measure?.size || 12) * (run.scale ?? 1));
+            const runW = Math.max(1, run.width > 0 ? run.width : runSize * Math.max(1, run.text.length) * 0.5);
+            const fName = res.name('font', 'hidden', hiddenFontObj);
+            out += `q BT /${fName} ${n(runSize)} Tf 3 Tr ${n(runW / runSize)} 0 0 -1 ${n(box.x + line.x + run.x)} ${n(box.y + line.baseline)} Tm /Span << /ActualText ${pdfUtf16Hex(run.text)} >> BDC (a) Tj EMC ET Q\n`;
+            textReport?.setHiddenText?.(true);
+          }
           if (d === undefined || d === null) continue;
           const ink = run.color && /^#[0-9a-fA-F]{3,8}$/.test(run.color) ? run.color : words.ink;
           const strike = words.strikes?.[li]?.[ri];
@@ -484,6 +566,22 @@ export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfIn
           const rect = (s: { x: number; width: number }) => `${n(s.x)} ${n(underline?.y ?? 0)} ${n(s.width)} ${n(underline?.height ?? 0)} re`;
           const under = pieces.filter((s) => s.ink === undefined).map(rect).join(' ');
           const origin = `1 0 0 1 ${n(box.x + line.x + run.x)} ${n(box.y + line.baseline)} cm\n`;
+          if (words.stroke || (words.paint && words.block)) {
+            // A gradient is painted through the run's shapes as a clip, on the text block, and
+            // an outline is the run's glyphs stroked: under the fill for outside, over the fill for centred.
+            const edge = words.stroke;
+            const glyphs = d ? svgPath(d) : '';
+            const marks = `${under ? `${under} ` : ''}${glyphs}${strike && strike.width > 0 ? `0 ${n(strike.y)} ${n(strike.width)} ${n(strike.height)} re ` : ''}`;
+            const fill = !marks ? '' : words.paint && words.block
+              ? `q\n${origin}${marks}W n\n1 0 0 1 ${n(-(box.x + line.x + run.x))} ${n(-(box.y + line.baseline))} cm\n${gradientFill(words.paint, words.block)}Q\n`
+              : `q ${opacityGs(ink === words.ink ? words.inkOpacity : undefined)}${color(ink, 'rg')} ${origin}${marks}f\nQ\n`;
+            const line2 = edge && glyphs ? `q ${opacityGs(undefined, edge.opacity)}${color(edge.color, 'RG')} ${n(edge.outside ? edge.width * 2 : edge.width)} w 0 j 4 M ${origin}${glyphs}S\nQ\n` : '';
+            out += edge?.outside ? line2 + fill : fill + line2;
+            for (const s of pieces) {
+              if (s.ink !== undefined) out += `q ${opacityGs(s.ink === words.ink ? words.inkOpacity : undefined)}${color(s.ink, 'rg')} ${origin}${rect(s)} f\nQ\n`;
+            }
+            continue;
+          }
           // As in CSS: the underline under the glyphs, the strike over them.
           if (d || strike || under) out += `q ${opacityGs(ink === words.ink ? words.inkOpacity : undefined)}${color(ink, 'rg')} ${origin}${under ? `${under} f\n` : ''}${d ? `${svgPath(d)}f\n` : ''}${strike && strike.width > 0 ? `0 ${n(strike.y)} ${n(strike.width)} ${n(strike.height)} re f\n` : ''}Q\n`;
           // A hanging space in another ink is a later fragment with its own paint.
@@ -535,20 +633,54 @@ export function designDrawPdf(pages: readonly DesignPdfPage[], info: DesignPdfIn
 
     const sx = art.w / page.width, sy = art.h / page.height;
     let content = `1 0 0 -1 0 ${n(item.size.h)} cm ${n(sx)} 0 0 ${n(sy)} ${n(art.x)} ${n(art.y)} cm\n`;
-    if (page.frame) content += paint(page.frame);
-    else if (page.background) content += `q ${color(page.background, 'rg')} 0 0 ${n(page.width)} ${n(page.height)} re f Q\n`;
-    const rows = page.ops.map(paint).join('');
+    const wrapArtifact = (opsStr: string): string => (tagged && opsStr ? `/Artifact BMC\n${opsStr}EMC\n` : opsStr);
+    if (page.frame) content += wrapArtifact(paint(page.frame));
+    else if (page.background) content += wrapArtifact(`q ${color(page.background, 'rg')} 0 0 ${n(page.width)} ${n(page.height)} re f Q\n`);
+    const paintMarked = (op: DrawOp): string => {
+      const drawn = paint(op);
+      if (!pageMark || !drawn) return drawn;
+      const entry = pageMark.byLayer.get(op.id);
+      if (!entry || entry === 'Artifact') return `${pdfMarkedContentOpen('Artifact')}${drawn}${pdfMarkedContentClose()}`;
+      return `${pdfMarkedContentOpen(entry.tag, entry.mcid)}${drawn}${pdfMarkedContentClose()}`;
+    };
+    const rows = page.ops.map(paintMarked).join('');
     content += page.clip && rows ? `q\n${clipTo(page.clip)}${rows}Q\n` : rows;
 
     const contents = objects.reserve(), pageNum = objects.reserve();
     objects.flate(contents, '', content);
-    objects.put(pageNum, `<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [0 0 ${n(item.size.w)} ${n(item.size.h)}] /Resources ${pageRes.dict()} /Contents ${contents} 0 R /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> >>`);
+    const structParents = tagged ? ` /StructParents ${pageIndex}` : '';
+    objects.put(pageNum, `<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [0 0 ${n(item.size.w)} ${n(item.size.h)}] /Resources ${pageRes.dict()} /Contents ${contents} 0 R /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>${structParents} >>`);
     kids.push(pageNum);
+
+    if (pageMark && docElemNum !== null) {
+      const elems: number[] = [];
+      for (const entry of pageMark.items) {
+        const elemNum = objects.reserve();
+        const altPart = entry.alt ? ` /Alt ${pdfText(entry.alt)}` : '';
+        objects.put(elemNum, `<< /Type /StructElem /S /${entry.tag} /P ${docElemNum} 0 R /Pg ${pageNum} 0 R /K ${entry.mcid}${altPart} >>`);
+        elems.push(elemNum);
+        allStructElems.push(elemNum);
+      }
+      pageStructElems.push(elems);
+    }
   }
 
   objects.put(pagesNum, `<< /Type /Pages /Kids [${kids.map((k) => `${k} 0 R`).join(' ')}] /Count ${kids.length} >>`);
-  objects.put(catalog, `<< /Type /Catalog /Pages ${pagesNum} 0 R >>`);
-  const fields = Object.entries({ Title: info.title, Author: info.author, Subject: info.subject, Keywords: info.keywords, Creator: info.creator })
+  let catalogExtra = '';
+  if (tagged && structRootNum !== null && docElemNum !== null && parentTreeNum !== null) {
+    const nums = pageStructElems.map((elems, i) => `${i} [${elems.map((e) => `${e} 0 R`).join(' ')}]`).join(' ');
+    objects.put(parentTreeNum, `<< /Nums [${nums}] >>`);
+    objects.put(docElemNum, `<< /Type /StructElem /S /Document /P ${structRootNum} 0 R /K [${allStructElems.map((e) => `${e} 0 R`).join(' ')}] >>`);
+    objects.put(structRootNum, `<< /Type /StructTreeRoot /K [${docElemNum} 0 R] /ParentTree ${parentTreeNum} 0 R /ParentTreeNextKey ${kids.length} >>`);
+    catalogExtra += ` /MarkInfo << /Marked true >> /StructTreeRoot ${structRootNum} 0 R`;
+  }
+  const docLang = structPlan?.lang ?? (info.lang?.trim() || undefined);
+  if (docLang) catalogExtra += ` /Lang ${pdfText(docLang)}`;
+  const docTitle = info.title?.trim() || structPlan?.title;
+  if (docTitle) catalogExtra += ' /ViewerPreferences << /DisplayDocTitle true >>';
+  objects.put(catalog, `<< /Type /Catalog /Pages ${pagesNum} 0 R${catalogExtra} >>`);
+  const effectiveInfo = { ...info, ...(docTitle && !info.title ? { title: docTitle } : {}) };
+  const fields = Object.entries({ Title: effectiveInfo.title, Author: effectiveInfo.author, Subject: effectiveInfo.subject, Keywords: effectiveInfo.keywords, Creator: effectiveInfo.creator })
     .filter((e): e is [string, string] => !!e[1]);
   let infoNum: number | null = null;
   if (fields.length) {

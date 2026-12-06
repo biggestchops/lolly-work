@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import type { ColourRolesReadingV1 } from '../brand-system-v1.ts';
+import type { BrandRuleV1, ColourRolesReadingV1 } from '../brand-system-v1.ts';
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 
@@ -134,6 +134,48 @@ export interface TokenInspection {
    * omits it, so a tool feature-detects the field.
    */
   colourRoles?: ColourRolesReadingV1;
+  /**
+   * The document's declared scales (v1.390, plan 381), in the record's order. Present
+   * only when the document declares one, so a tool reads a missing field as no scales;
+   * an older host omits it too. A step's value follows the read options, like
+   * `tokens[].resolved`.
+   */
+  scales?: TokenScale[];
+}
+
+/**
+ * A declared scale (v1.390, plan 381): a `brandSystem.roles[]` entry with
+ * `group: "scale"`, whose token resources are its steps in order. At most 64 steps
+ * are read; an asset resource, a repeated step and every step past the 64th are left
+ * out and reported in the inspection's diagnostics.
+ */
+export interface TokenScale {
+  id: string;
+  label: string;
+  description?: string;
+  steps: TokenScaleStep[];
+}
+
+/** One step of a declared scale. */
+export interface TokenScaleStep {
+  /** The step's token path. */
+  path: string;
+  /** The token's type, or null when the path has no token. */
+  type: string | null;
+  /**
+   * The value in this read's selection. A colour is a hex string, the form
+   * `colors()` gives. Null when the step does not resolve.
+   */
+  value: unknown;
+}
+
+export interface TokenRulesFilter {
+  /** Return only rules of this kind (for example, `'tool-table'`). */
+  kind?: string;
+  /** Return only rules whose tool scope includes this tool id or is unrestricted. */
+  toolId?: string;
+  /** Return only rules whose mode scope includes this mode or kind id, or is unrestricted. */
+  mode?: string;
 }
 
 export interface TokensAPI {
@@ -207,6 +249,14 @@ export interface TokensAPI {
    * geometry, with an honest report that token definitions were unavailable.
    */
   snapshot?(): Promise<TokensSnapshot>;
+  /**
+   * Approved design-system rules matching an optional filter (plan 385 M3).
+   * Draft rules are never returned to hooks. Scope matching accepts rules that
+   * leave `scope.tools` or `scope.modes` unset, or list the requested value.
+   * Optional/additive: an older host omits this member, so hooks feature-detect
+   * `host.tokens?.rules`.
+   */
+  rules?(filter?: TokenRulesFilter): Promise<BrandRuleV1[]>;
 }
 
 /**

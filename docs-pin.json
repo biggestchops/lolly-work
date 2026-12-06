@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "https://github.com/lolly-tools/lolly",
-  "commit": "ab18b1774c43ee3823ed69f73eafb7e52cf03e00",
-  "manifestSha256": "d964cad07a9ae70561000d7b64d0216be01a79632977c629ebc784d32da6361e",
+  "commit": "b0433684374b04af6cd697bdf378e0e91509bb59",
+  "manifestSha256": "5e4cbbd29832cce8230762b7b3fb57179308b4def822e89adf2db740a5739c70",
   "files": {
     "account-lifecycle.md": {
       "sha256": "b030ca53a327bdeefb3ad3e2c139ab003387c3cccd3262b1fb0b0cf362b945c1",
@@ -81,7 +81,7 @@
       "source": "docs/manifest.json"
     },
     "document-agents.md": {
-      "sha256": "c31e3671c29017d143a6f3cf269e90ac4053dea31f3c8950e4f613aa235a151e",
+      "sha256": "9a82aef36cbf13fac0c877ec08ad65fd4bc796826a5093fc46acddf0882ea2b3",
       "source": "docs/work/document-agents.md"
     },
     "edge-cdn.md": {
@@ -701,7 +701,7 @@
       "source": "docs/shots/work/tool-policy.svg"
     },
     "status.md": {
-      "sha256": "dd61a8f16182a3b4ec5a1b693ccacba44b60f2ced0cd193efa63648d4667b64d",
+      "sha256": "5b491c5cc2f4e52e36d49a83b5409426ab313efcf0af898328e3bf6742da1ff8",
       "source": "docs/work/status.md"
     },
     "team-projects.md": {

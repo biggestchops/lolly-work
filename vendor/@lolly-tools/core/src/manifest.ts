@@ -62,6 +62,8 @@ export type InputType =
 export interface SelectOption {
   value: string;
   label?: string;
+  /** Legacy option values accepted on input and normalized to `value` (plan 378 M9). */
+  aliases?: string[];
   /** Offer this option only while the model matches: one map of input id to an
    *  accepted value (or list of values), every pair required, or a list of such
    *  maps, any one sufficient. The selected option always stays offered. */
@@ -142,6 +144,8 @@ export interface InputSpec {
   pattern?: string;
   rows?: number;
   placeholder?: string;
+  /** Marks the default as illustrative sample copy (Plan 378 D9a). */
+  sample?: boolean;
   // number
   min?: number;
   max?: number;
