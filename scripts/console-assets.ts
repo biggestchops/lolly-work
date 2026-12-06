@@ -96,6 +96,10 @@ export function checkConsoleAssets(dir = CONSOLE_DIR): string {
 }
 
 export function buildConsoleAssets(dir = CONSOLE_DIR, options?: { bundle?: boolean }): string {
+  // An image build installs production packages only, so esbuild is absent there. The
+  // committed bundle is the one to ship: check that index.html states its revision and
+  // leave the files alone. CI's test job rebuilds the bundle and fails on any difference.
+  if (options?.bundle === undefined && existsSync(join(dir, 'dist')) && !loadEsbuild()) return checkConsoleAssets(dir);
   if (shouldBundle(dir, options?.bundle)) {
     const outputs = renderBundle(dir);
     const distDir = join(dir, 'dist');
