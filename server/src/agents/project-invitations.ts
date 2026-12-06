@@ -47,7 +47,10 @@ export function registerProjectInvitations(router: ReturnType<typeof createRoute
     const agent = await d.store.getProjectAgent(ctx.params.agentId!);
     if (!agent || agent.projectId !== admitted.project.id) return sendError(res, 404, 'NOT_FOUND', 'This agent invitation is not available.');
     if (agent.createdBy !== admitted.user.id && !accessAtLeast(admitted.access, 'manager')) return sendError(res, 403, 'FORBIDDEN', 'Only the inviter or a project manager can revoke this invitation.');
-    await d.store.revokeProjectAgent(agent.id, new Date().toISOString()); await d.rooms?.disconnect(agent.id);
+    await d.store.revokeProjectAgent(agent.id, new Date().toISOString());
+    await d.rooms?.disconnect(agent.id);
+    d.presence?.removeAgent(agent.id);
+    d.eventsHub?.revokeAgent(agent.id);
     await d.audit(`user:${admitted.user.id}`, 'agent.project-revoke', `project:${admitted.project.id}`, agentAttribution(agent));
     res.writeHead(204); res.end();
   });

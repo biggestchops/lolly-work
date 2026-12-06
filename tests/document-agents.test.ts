@@ -106,7 +106,10 @@ async function exercise(store: Store) {
     const locked = await mcp('tools/call', { name: 'apply_document_ops', arguments: { batchId: 'locked_edit', expectedRevision: (await store.getSession('document'))!.rev, ops: [{ k: 'param', key: 'locked', value: 'Bad' }] } });
     assert.deepEqual(locked.body.result.structuredContent.rejectedIds, [`${invite.agent.id}_locked_edit_0`]); assert.equal((await store.getSession('document'))!.inputs.locked, 'Approved');
     const viewerInvite = await http(cookieOf(reader), 'POST', '/api/v1/sessions/document/agents', { label: 'Reader helper', role: 'viewer' }); assert.equal(viewerInvite.status, 201);
-    const viewer = await viewerInvite.json() as Invitation; assert.equal((await mcp('tools/list', {}, viewer.secret)).body.result.tools.length, 1);
+    const viewer = await viewerInvite.json() as Invitation;
+    const viewerListed = (await mcp('tools/list', {}, viewer.secret)).body.result.tools as Array<{ name: string }>;
+    assert.ok(viewerListed.some(t => t.name === 'read_document'));
+    assert.equal(viewerListed.some(t => t.name === 'apply_document_ops' || t.name === 'resolve_thread'), false);
     const refused = await mcp('tools/call', { name: 'apply_document_ops', arguments: { ...args, batchId: 'viewer_edit', expectedRevision: (await store.getSession('document'))!.rev } }, viewer.secret);
     assert.match(refused.body.result.content[0]!.text, /READ_ONLY/);
     assert.equal((await http(cookieOf(reader), 'POST', '/api/v1/sessions/document/agents', { label: 'Escalation', role: 'editor' })).status, 403);

@@ -17,8 +17,11 @@
  * read as a thread id.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { commentId, readCommentAnchor, readCommentThread, COMMENT_MESSAGE_LIMIT, COMMENT_BODY_LIMIT, COMMENT_THREAD_BYTES,
+import { commentId, COMMENT_MESSAGE_LIMIT, COMMENT_BODY_LIMIT, COMMENT_THREAD_BYTES,
   type CommentMention, type CommentMessage, type CommentThread } from '@lolly-tools/core/canvas-review-v1';
+import { readUnifiedCommentAnchor, readUnifiedSessionThread, readWorkRefs, type SocialCommentMessage, type UnifiedCommentAnchor } from './social-types.ts';
+import { recordAgentThreadWakeups, type AgentEventsHub } from '../agents/events-hub.ts';
+import type { WorkspacePresenceRegistry } from '../agents/presence-bridge.ts';
 import { createRouter, readJson, sendError, sendJson } from '../api/router.ts';
 import type { InstanceConfig } from '../config/instance.ts';
 import { eligibleInvitees, normalizeQuery } from '../collab/invites.ts';
@@ -46,6 +49,8 @@ interface Dependencies {
    *  Undefined where no room runs (the Vercel function); GET then reports
    *  `features.events: false` and the shell keeps polling. */
   roomEvents?: (sessionId: string, frame: CommentEventFrame) => void;
+  presence?: WorkspacePresenceRegistry;
+  eventsHub?: AgentEventsHub;
 }
 
 /** Per-person write limits: every create and every command counts. */
@@ -107,8 +112,18 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
     mentionsOn() && requested.length ? (await eligibleMentionIds({ store: d.store, config: d.config },
       { session: access.session, project: access.project, requested, actorId: access.user.id, grants: access.grants })).kept : [];
   /** Tell the room, best effort: a peer that misses it still polls. */
-  const announce = (thread: CommentThread) => {
+  const announce = (projectId: string, thread: CommentThread) => {
     try { d.roomEvents?.(thread.sessionId, { t: 'comment', threadId: thread.id, revision: thread.revision }); } catch { /* polling covers it */ }
+    try {
+      d.presence?.gateway()?.emitThreadEvent({
+        t: 'thread-event',
+        projectId,
+        subjectKind: 'session',
+        subjectId: thread.sessionId,
+        threadId: thread.id,
+        revision: thread.revision,
+      });
+    } catch { /* polling covers it */ }
   };
   const notify = async (access: Access, thread: CommentThread, message: CommentMessage, mentions: readonly CommentMention[], kind: 'create' | 'reply' | 'edit') =>
     (await recordCommentNotices(noticeDeps, { session: access.session, project: access.project, thread, message, actor: access.user,
@@ -141,9 +156,11 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
     const access = await gate(req, res, ctx.params.id!); if (!access) return;
     if (!access.permissions.create) return sendError(res, 403, 'FORBIDDEN', 'Creating comments is disabled.');
     if (!writeAllowed(res, access.user.id)) return;
-    const body = await readJson(req, COMMENT_BODY_BYTES), anchor = object(body) ? readCommentAnchor(body.anchor) : null;
+    const body = await readJson(req, COMMENT_BODY_BYTES), anchor = object(body) ? readUnifiedCommentAnchor(body.anchor) : null;
     if (!object(body) || !commentId(body.id) || !commentId(body.messageId) || !anchor || !bodyText(body.body))
       return sendError(res, 400, 'INVALID_INPUT', 'A valid anchor, message and identifiers are required.');
+    const workRefs = readWorkRefs(body.workRefs);
+    if (!workRefs) return sendError(res, 400, 'INVALID_INPUT', 'workRefs must be a list of at most 8 work references.');
     const requested = body.mentions === undefined ? [] : readMentionRequest(body.mentions);
     if (!requested) return sendError(res, 400, 'INVALID_INPUT', 'mentions must be a list of at most 10 person ids.');
     const sendExisting = async () => {
@@ -151,7 +168,7 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
       if (!previous) return false;
       if (previous.sessionId !== access.session.id || previous.authorId !== access.user.id
         || previous.messages[0]?.id !== body.messageId || previous.messages[0]?.body !== String(body.body).trim()
-        || JSON.stringify(readCommentAnchor(previous.anchor)) !== JSON.stringify(anchor)) sendError(res, 409, 'CONFLICT', 'That comment identifier is already used.');
+        || JSON.stringify(readUnifiedCommentAnchor(previous.anchor)) !== JSON.stringify(anchor)) sendError(res, 409, 'CONFLICT', 'That comment identifier is already used.');
       // A retry of a comment that was saved: its notices were written then.
       else sendJson(res, 200, { thread: previous, notified: true });
       return true;
@@ -166,10 +183,10 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
     }
     const mentions = await keepMentions(access, requested);
     const now = new Date().toISOString(), name = mentionName(access.user);
-    const message: CommentMessage = { id: body.messageId, authorId: access.user.id, authorName: name, body: body.body.trim(), createdAt: now,
-      ...(mentions.length ? { mentions } : {}) };
-    const thread: CommentThread = { id: body.id, sessionId: access.session.id, anchor, authorId: access.user.id, authorName: name,
-      revision: 1, createdAt: now, updatedAt: now, messages: [message] };
+    const message: SocialCommentMessage = { id: body.messageId, authorId: access.user.id, authorName: name, body: body.body.trim(), createdAt: now,
+      ...(mentions.length ? { mentions } : {}), ...(workRefs.length ? { workRefs } : {}) };
+    const thread = { id: body.id, sessionId: access.session.id, anchor: anchor as CommentThread['anchor'], authorId: access.user.id, authorName: name,
+      revision: 1, createdAt: now, updatedAt: now, messages: [message as CommentMessage] } satisfies CommentThread;
     const created = await d.store.createCommentThread(thread);
     if (created === 'limit') return sendError(res, 409, 'COMMENT_LIMIT', 'This canvas has reached its comment limit.');
     if (created === 'exists') {
@@ -178,8 +195,26 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
     }
     await d.audit(`user:${access.user.id}`, 'comment.create', `session:${thread.sessionId}`, { threadId: thread.id, anchorKind: thread.anchor.kind,
       mentioned: mentions.map((m) => m.id) });
-    announce(thread);
-    sendJson(res, 201, { thread, notified: await notify(access, thread, message, mentions, 'create') });
+    announce(access.project.id, thread);
+    await recordAgentThreadWakeups({
+      store: d.store,
+      eventsHub: d.eventsHub,
+      thread: {
+        id: thread.id,
+        subjectKind: 'session',
+        subjectId: thread.sessionId,
+        projectId: access.project.id,
+        sessionId: thread.sessionId,
+        anchor: anchor as UnifiedCommentAnchor,
+        messages: [message],
+      },
+      message,
+      senderActorId: access.user.id,
+      requestedMentions: requested,
+    }).catch(() => {});
+    const notified = await notify(access, thread, message as CommentMessage, mentions, 'create');
+    for (const m of mentions) d.presence?.gateway()?.refreshInboxBadge(m.id);
+    sendJson(res, 201, { thread, notified });
   });
   router.add('POST', `${path}/:threadId`, async (req, res, ctx) => {
     const access = await gate(req, res, ctx.params.id!); if (!access) return;
@@ -187,6 +222,8 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
     if (!writeAllowed(res, access.user.id)) return;
     const body = await readJson(req, COMMENT_BODY_BYTES);
     if (!object(body) || !Number.isSafeInteger(body.revision) || typeof body.action !== 'string') return sendError(res, 400, 'INVALID_INPUT', 'A comment revision and action are required.');
+    const workRefs = body.workRefs === undefined ? undefined : readWorkRefs(body.workRefs);
+    if (workRefs === null) return sendError(res, 400, 'INVALID_INPUT', 'workRefs must be a list of at most 8 work references.');
     const requested = body.mentions === undefined || !['reply', 'edit'].includes(body.action) ? undefined : readMentionRequest(body.mentions);
     if (requested === null) return sendError(res, 400, 'INVALID_INPUT', 'mentions must be a list of at most 10 person ids.');
     const previous = await d.store.getCommentThread(ctx.params.threadId!);
@@ -207,7 +244,7 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
       if (next.messages.length >= COMMENT_MESSAGE_LIMIT) return sendError(res, 409, 'COMMENT_LIMIT', 'This thread has reached its reply limit.');
       mentions = await keepMentions(access, requested ?? []);
       written = { id: body.messageId, authorId: access.user.id, authorName: mentionName(access.user), body: body.body.trim(), createdAt: now,
-        ...(mentions.length ? { mentions } : {}) };
+        ...(mentions.length ? { mentions } : {}), ...(workRefs && workRefs.length ? { workRefs } : {}) } as CommentMessage;
       next.messages.push(written);
     } else if (body.action === 'resolve' || body.action === 'reopen') {
       if (!(access.permissions.resolveAny || access.permissions.create && previous.authorId === access.user.id)) return sendError(res, 403, 'FORBIDDEN', 'You cannot resolve this thread.');
@@ -224,15 +261,37 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
         // No list in the request keeps the mentions whose @Name is still in the text.
         mentions = requested === undefined ? mentionsStillInBody(message.mentions, message.body) : await keepMentions(access, requested);
         if (mentions.length) message.mentions = mentions; else delete message.mentions;
+        if (workRefs !== undefined) {
+          if (workRefs.length) (message as SocialCommentMessage).workRefs = workRefs;
+          else delete (message as SocialCommentMessage).workRefs;
+        }
         written = message;
-      } else { message.body = ''; message.deletedAt = now; delete message.mentions; }
+      } else { message.body = ''; message.deletedAt = now; delete message.mentions; delete (message as SocialCommentMessage).workRefs; }
     } else return sendError(res, 400, 'INVALID_INPUT', 'Unknown comment action.');
     next.revision++; next.updatedAt = now;
-    if (JSON.stringify(next).length > COMMENT_THREAD_BYTES || !readCommentThread(next)) return sendError(res, 409, 'COMMENT_LIMIT', 'This thread is full.');
+    if (JSON.stringify(next).length > COMMENT_THREAD_BYTES || !readUnifiedSessionThread(next)) return sendError(res, 409, 'COMMENT_LIMIT', 'This thread is full.');
     if (!await d.store.casCommentThread(next, previous.revision)) return sendError(res, 409, 'COMMENT_CHANGED', 'This thread changed. Refresh it before sending.');
     await d.audit(`user:${access.user.id}`, `comment.${body.action}`, `session:${next.sessionId}`, { threadId: next.id, revision: next.revision,
       ...(written ? { mentioned: mentions.map((m) => m.id) } : {}) });
-    announce(next);
+    announce(access.project.id, next);
+    if (written && (body.action === 'reply' || body.action === 'edit')) {
+      await recordAgentThreadWakeups({
+        store: d.store,
+        eventsHub: d.eventsHub,
+        thread: {
+          id: next.id,
+          subjectKind: 'session',
+          subjectId: next.sessionId,
+          projectId: access.project.id,
+          sessionId: next.sessionId,
+          anchor: next.anchor as unknown as UnifiedCommentAnchor,
+          messages: next.messages as unknown as SocialCommentMessage[],
+        },
+        message: written as unknown as SocialCommentMessage,
+        senderActorId: access.user.id,
+        requestedMentions: requested ?? [],
+      }).catch(() => {});
+    }
     const notified = written && (body.action === 'reply' || body.action === 'edit')
       ? await notify(access, next, written, mentions, body.action) : true;
     sendJson(res, 200, { thread: next, notified });
@@ -257,6 +316,7 @@ export function registerCommentRoutes(router: ReturnType<typeof createRouter>, d
     if (threadIds.length) {
       await d.store.markCommentsRead(access.user.id, access.session.id, threadIds.map((threadId) => ({ threadId, at: readAt })));
       await d.store.deleteCommentNotices(access.user.id, { threadIds });
+      d.presence?.gateway()?.refreshInboxBadge(access.user.id);
     }
     sendJson(res, 200, { readAt, count: threadIds.length }, PRIVATE);
   });

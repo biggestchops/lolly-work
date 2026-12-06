@@ -61,6 +61,7 @@ import { createPostgresBrandEditStore } from '../brand/edit-store.ts';
 import { createPostgresRenderApiStore } from '../render-api/store.ts';
 import { createPostgresUploadStore } from '../uploads/postgres.ts';
 import { createPostgresCampaignAndTriggerStore } from '../campaigns/store.ts';
+import { createPostgresSocialStore } from '../comments/social-store.ts';
 import {
   COMMENT_NOTICE_COUNT_MAX, SESSION_REVISION_LIMIT, UNRECORDED_CALLBACK_ATTEMPT, commentNoticeId, effectiveGroups, noticeKeepCount, noticeListLimit, validateProjectTransferMetadataLimits,
   type ProjectTransferMetadata,
@@ -740,6 +741,7 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
     ...createPostgresBrandEditStore(pool),
     ...createPostgresUploadStore(pool),
     ...createPostgresCampaignAndTriggerStore(pool),
+    ...createPostgresSocialStore(pool),
     ...createPostgresOidcLogout(pool),
     ...createPostgresPasskeys(pool),
     ...createPostgresSubjects(pool, () => roleGroups),
@@ -3153,6 +3155,7 @@ export async function createPostgresStore(databaseUrl: string, opts: { poolMax?:
     async getAccountAgent(id) { const { rows } = await pool.query('select * from account_agents where id = $1', [id]); return rows[0] ? accountAgentFromRow(rows[0]) : null; },
     async findAccountAgentByHash(hash) { const { rows } = await pool.query('select * from account_agents where token_hash = $1', [hash]); return rows[0] ? accountAgentFromRow(rows[0]) : null; },
     async listAccountAgents(userId) { const { rows } = await pool.query('select * from account_agents where created_by = $1 order by created_at, id', [userId]); return rows.map(accountAgentFromRow); },
+    async listAllAccountAgents() { const { rows } = await pool.query('select * from account_agents order by created_at, id'); return rows.map(accountAgentFromRow); },
     async revokeAccountAgent(id, at) { await pool.query('update account_agents set revoked_at = $2 where id = $1 and revoked_at is null', [id, at]); },
     async createAgentSession(session, agentId, requestId, digest) {
       const client = await pool.connect();

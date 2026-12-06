@@ -16,6 +16,9 @@ import { createToolPoolReader, RENDER_POOLS, type RenderPool } from '../render/p
 import { createFilePreview, readPreviewInput, PREVIEW_INPUT_LIMIT } from '../catalog/file-preview.ts';
 import { visibleSourceStatuses } from '../catalog/source-status.ts';
 import { registerCommentRoutes } from '../comments/routes.ts';
+import { registerSocialRoutes } from '../comments/social-routes.ts';
+import { createWorkspacePresenceRegistry, fenceWorkspacePeersForRecipient, type WorkspacePresenceRegistry } from '../agents/presence-bridge.ts';
+import { createAgentEventsHub, type AgentEventsHub } from '../agents/events-hub.ts';
 import { registerShareRoutes } from '../access/share-routes.ts';
 import { resolveSharingPolicy } from '../policy/sharing.ts';
 /**
@@ -422,6 +425,8 @@ export interface AppDeps {
   liveCollab?: boolean;
   /** Native clients exchange their HTTP session for one room-scoped socket ticket. */
   collabSocketTicket?: (cookie: string, sessionId: string) => string | null;
+  workspacePresence?: WorkspacePresenceRegistry;
+  agentEventsHub?: AgentEventsHub;
   /** Byte storage for instance-owned catalog assets (plans/26 §2, plans/27 §5).
    *  main.ts builds the configured driver (pg default / s3); tests and the
    *  Vercel path fall back to an in-memory store. */
@@ -11389,7 +11394,22 @@ export function buildApp(deps: AppDeps): App {
   registerProjectFolderRoutes(router, { store, memberOf, requireAction, projectAccessOf, audit });
   registerProjectTransferInventoryRoutes(router, { store, memberOf, requireAction, projectAccessOf, delegated: req => !!agentRequests.principal(req) });
   registerShareRoutes(router, { config, store, memberOf, requireAction, projectAccessOf, audit });
-  registerAgentRoutes(router, { store, config, blobs, memberOf, projectAccessOf, audit, origin: config.instance.baseUrl, rooms: deps.agentRooms, projectRequest: agentRequests.run,
+  const workspacePresence = deps.workspacePresence ?? createWorkspacePresenceRegistry();
+  const agentEventsHub = deps.agentEventsHub ?? createAgentEventsHub();
+  const socialService = registerSocialRoutes(router, {
+    config,
+    store,
+    secrets,
+    presence: workspacePresence,
+    eventsHub: agentEventsHub,
+    liveCollab: deps.liveCollab,
+    projectPresence: deps.projectPresence,
+    roomEvents: deps.roomEvents,
+    memberOf,
+    audit,
+  });
+  registerAgentRoutes(router, { store, config, secrets, blobs, memberOf, projectAccessOf, audit, origin: config.instance.baseUrl, rooms: deps.agentRooms, projectRequest: agentRequests.run,
+    social: socialService, presence: workspacePresence, eventsHub: agentEventsHub,
     delegated: (req) => !!agentRequests.principal(req), routes: () => router.descriptions(),
     accountRequest: agentRequests.answer, durableRenders: !!deps.onRenderRunner,
     flagOn: async (id) => resolveFeatureFlags(await store.listFlagGovernance())[id]?.default === true });
@@ -11398,7 +11418,7 @@ export function buildApp(deps: AppDeps): App {
     const gate = await projectGate(req, res, ctx.params.id as string, 'viewer');
     if (!gate) return;
     const live = deps.projectPresence?.(gate.project.id) ?? [];
-    const sessions: import('../collab/rooms.ts').SessionPresenceSnapshot[] = [];
+    const sessionsById = new Map<string, import('../collab/rooms.ts').SessionPresenceSnapshot>();
     const principal = { userId: gate.user.id, groups: gate.user.groups, role: gate.user.role as Role };
     for (let i = 0; i < Math.min(live.length, 500); i += 8) {
       const rows = await Promise.all(live.slice(i, Math.min(i + 8, 500)).map(async row => {
@@ -11406,9 +11426,35 @@ export function buildApp(deps: AppDeps): App {
         if (!session || session.deletedAt || session.projectId !== gate.project.id || !evaluate(principal, 'session.view', [`session:${session.id}`, `project:${gate.project.id}`, '*'], gate.grants)) return null;
         return row;
       }));
-      sessions.push(...rows.filter((row): row is NonNullable<typeof row> => row !== null));
+      for (const row of rows) {
+        if (row) sessionsById.set(row.sessionId, { sessionId: row.sessionId, peers: [...row.peers] });
+      }
     }
-    sendJson(res, 200, { available: !!deps.projectPresence, updatedAt: new Date().toISOString(), sessions, truncated: live.length > 500 }, { 'cache-control': 'private, no-store' });
+    const peers = await fenceWorkspacePeersForRecipient({
+      store,
+      recipient: gate.user,
+      presence: workspacePresence,
+      projectPresence: deps.projectPresence,
+      projectFilter: gate.project.id,
+    });
+    for (const peer of peers) {
+      if (peer.kind !== 'agent' || peer.browse?.open?.kind !== 'session') continue;
+      const sid = peer.browse.open.id;
+      const entry = sessionsById.get(sid) ?? { sessionId: sid, peers: [] };
+      if (!entry.peers.some((p) => p.id === peer.id || `agent:${p.id}` === peer.id)) {
+        entry.peers.push({
+          id: peer.id,
+          name: peer.name,
+          color: peer.color,
+          away: false,
+          role: peer.browse.open.mode === 'edit' ? 'writer' : 'observer',
+          kind: 'agent',
+        });
+      }
+      sessionsById.set(sid, entry);
+    }
+    const sessions = [...sessionsById.values()];
+    sendJson(res, 200, { available: !!deps.projectPresence || deps.liveCollab !== false, updatedAt: new Date().toISOString(), sessions, peers, truncated: live.length > 500 }, { 'cache-control': 'private, no-store' });
   });
 
   // GET /projects - projects visible to the caller (own + team by group; admins all).
@@ -12348,7 +12394,7 @@ export function buildApp(deps: AppDeps): App {
     sendJson(res, 200, { ticket });
   });
 
-  registerCommentRoutes(router, { config, store, memberOf, audit, sessionFor: collabSessionFor, people, roomEvents: deps.roomEvents });
+  registerCommentRoutes(router, { config, store, memberOf, audit, sessionFor: collabSessionFor, people, roomEvents: deps.roomEvents, presence: workspacePresence, eventsHub: agentEventsHub });
   registerVersionRoutes(router, { config, store, memberOf, audit, auditBody, sessionFor: collabSessionFor, rooms: deps.versionRooms,
     toolInputs: toolId => readToolInputs(config.instance.pack, toolId) });
   registerHistoryRoutes(router, { store, memberOf, delegated: req => !!agentRequests.principal(req) });

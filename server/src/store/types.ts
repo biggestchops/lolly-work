@@ -53,6 +53,7 @@ import type { BrandPageStore } from '../brand-pages/types.ts';
 import type { BrandEditStore } from '../brand/edit-store.ts';
 import type { UploadStore } from '../uploads/scoped.ts';
 import type { CampaignAndTriggerStore } from '../campaigns/store.ts';
+import type { SocialStore } from '../comments/social-store.ts';
 import type { ProjectFileLimits, ProjectFileRecord, ProjectFileReservation } from '../projects/files.ts';
 import type { ProjectAccess } from '../rbac/project-access.ts';
 import { sha256Hex } from '../lib/crypto.ts';
@@ -634,10 +635,12 @@ export interface DocumentAgentRecord {
   createdAt: string; expiresAt: string; revokedAt?: string;
   /** Internal room projection of a project invitation, never accepted from a client. */
   projectAgentId?: string;
+  /** Internal room projection of an account invitation, never accepted from a client. */
+  accountAgentId?: string;
 }
 
 /** One member delegates their current access to a named agent in one project. */
-export type ProjectAgentRecord = Omit<DocumentAgentRecord, 'sessionId' | 'projectAgentId'>;
+export type ProjectAgentRecord = Omit<DocumentAgentRecord, 'sessionId' | 'projectAgentId' | 'accountAgentId'>;
 
 /** One member delegates their current access across the instance to a named agent (migration 0101). */
 export type AccountAgentRecord = Omit<ProjectAgentRecord, 'projectId'>;
@@ -1316,7 +1319,7 @@ export interface CatalogDeliverySnapshot {
   bytes: Buffer; until: number; toolIds: string[]; assetIds: string[];
 }
 
-export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, BrandPageStore, BrandEditStore, PasskeyStore, SubjectStore, UploadStore, CampaignAndTriggerStore {
+export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, BrandPageStore, BrandEditStore, PasskeyStore, SubjectStore, UploadStore, CampaignAndTriggerStore, SocialStore {
   getCommentThread(id: string): Promise<CommentThread | null>;
   listCommentThreads(sessionId: string): Promise<CommentThread[]>;
   createCommentThread(thread: CommentThread): Promise<'created' | 'exists' | 'limit'>;
@@ -2078,6 +2081,8 @@ export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, Bra
   findAccountAgentByHash(hash: string): Promise<AccountAgentRecord | null>;
   /** One member's own account invitations, oldest first. */
   listAccountAgents(userId: string): Promise<AccountAgentRecord[]>;
+  /** All account invitations across the instance, for mention resolution. */
+  listAllAccountAgents(): Promise<AccountAgentRecord[]>;
   revokeAccountAgent(id: string, at: string): Promise<void>;
   /** Creation and its retry receipt commit together; retries never replace an edited session. */
   createAgentSession(session: SessionRecord, agentId: string, requestId: string, digest: string): Promise<'created' | 'replayed' | 'conflict' | 'refused'>;

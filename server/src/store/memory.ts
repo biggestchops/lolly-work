@@ -58,6 +58,7 @@ import { createMemoryBrandEditStore } from '../brand/edit-store.ts';
 import { createMemoryRenderApiStore } from '../render-api/store.ts';
 import { createMemoryUploadStore } from '../uploads/memory.ts';
 import { createMemoryCampaignAndTriggerStore } from '../campaigns/store.ts';
+import { createMemorySocialStore } from '../comments/social-store.ts';
 import {
   COMMENT_NOTICE_COUNT_MAX, SESSION_REVISION_LIMIT, UNRECORDED_CALLBACK_ATTEMPT, automationCallbackSummary, commentNoticeId, effectiveGroups, noticeKeepCount, noticeListLimit, validateProjectTransferMetadataLimits,
   type ProjectTransferMetadata,
@@ -325,6 +326,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     ...brandEdits,
     ...createMemoryUploadStore(),
     ...createMemoryCampaignAndTriggerStore(),
+    ...createMemorySocialStore(),
     ...createMemoryOidcLogout(),
     ...passkeys.store,
     brandPersistence: 'ephemeral',
@@ -2000,6 +2002,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
     async getAccountAgent(id) { const rec = accountAgents.get(id); return rec ? { ...rec } : null; },
     async findAccountAgentByHash(hash) { const rec = [...accountAgents.values()].find(r => r.tokenHash === hash); return rec ? { ...rec } : null; },
     async listAccountAgents(userId) { return [...accountAgents.values()].filter(r => r.createdBy === userId).map(r => ({ ...r })); },
+    async listAllAccountAgents() { return [...accountAgents.values()].map(r => ({ ...r })); },
     async revokeAccountAgent(id, at) { const rec = accountAgents.get(id); if (rec && !rec.revokedAt) rec.revokedAt = at; },
     async createAgentSession(session, agentId, requestId, digest) {
       const agent = projectAgents.get(agentId), creator = agent && userById(agent.createdBy);

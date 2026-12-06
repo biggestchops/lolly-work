@@ -19,6 +19,8 @@ import type { UpdateChecker } from './updates/checker.ts';
 import { parseBackgroundPollMs, parseRenderConcurrency, type RenderRunner } from './renders/runner.ts';
 import { startDeliveryScheduler, type DeliveryScheduler } from './delivery/scheduler.ts';
 import { createCollabGateway } from './collab/gateway.ts';
+import { createWorkspaceGateway } from './collab/workspace-gateway.ts';
+import { createWorkspacePresenceRegistry } from './agents/presence-bridge.ts';
 import { createNearbyRegistry } from './collab/nearby.ts';
 import { createSiemForwarder } from './observability/siem.ts';
 import { createOtel, setProcessOtel } from './observability/otel.ts';
@@ -189,6 +191,14 @@ if (process.env.LW_SEED_CONFIG) {
 // room registry can be injected into the HTTP app as `listCollabRooms` - the
 // admin console's `GET /api/v1/collab/rooms` (see app.ts's `AppDeps`).
 const collab = createCollabGateway({ config, store, secrets });
+const workspacePresence = createWorkspacePresenceRegistry();
+const workspace = createWorkspaceGateway({
+  config,
+  store,
+  secrets,
+  presence: workspacePresence,
+  projectPresence: id => collab.projectPresence(id),
+});
 
 // Instance-mediated "nearby" (plans/26 §8): an in-memory presence registry, wired
 // ONLY here in the long-lived process. The Vercel function never constructs it, so
@@ -239,6 +249,7 @@ let deliveryScheduler: DeliveryScheduler | undefined;
 let edgeOutbox: EdgePurgeOutbox | undefined;
 let updateChecker: UpdateChecker | undefined;
 const app = buildApp({ config, store, secrets, blobs, otel, listCollabRooms: () => collab.snapshot(), projectPresence: id => collab.projectPresence(id), nearby, agentRooms: collab.agents,
+  workspacePresence,
   // A saved comment write tells the people in that session's live room (plan 76 M4).
   roomEvents: (id, frame) => collab.notifyComment(id, frame),
   // Version restores go through the live room, like an agent's edits (plan 76 M4).
@@ -406,7 +417,7 @@ const port = Number(process.env.PORT ?? 8787);
 
 const server = createServer((req, res) => void app(req, res));
 server.on('upgrade', (req, socket, head) => {
-  if (!collab.handleUpgrade(req, socket, head)) socket.destroy();
+  if (!collab.handleUpgrade(req, socket, head) && !workspace.handleUpgrade(req, socket, head)) socket.destroy();
 });
 server.listen(port, () => {
   console.log(`[lolly-work] ${config.instance.name} on :${port} (${config.policy.defaultAccessMode}, telemetry=${config.policy.telemetry}/${config.policy.telemetryAttribution})`);
@@ -439,6 +450,8 @@ const shutdown = async (signal: string): Promise<void> => {
     } catch (err) {
       console.error('[lolly-work] collab drain failed:', (err as Error)?.message ?? err);
     } finally {
+      workspace.close();
+      workspacePresence.close();
       collab.close();
     }
   })()]);

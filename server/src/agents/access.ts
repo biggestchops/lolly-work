@@ -3,7 +3,7 @@
 import { randomId, sha256Hex } from '../lib/crypto.ts';
 import { evaluate, mayEditCollab, mayJoinCollab, type Grant, type Role } from '../rbac/evaluate.ts';
 import { accessAtLeast, effectiveProjectAccess } from '../rbac/project-access.ts';
-import type { AccountAgentRecord, DocumentAgentRecord, ProjectAgentRecord, Store, UserRecord } from '../store/types.ts';
+import type { AccountAgentRecord, DocumentAgentRecord, ProjectAgentRecord, SessionRecord, Store, UserRecord } from '../store/types.ts';
 
 export const AGENT_TOKEN_PREFIX = 'lwa_';
 export const agentSecret = () => { const secret = AGENT_TOKEN_PREFIX + randomId(32); return { secret, tokenHash: sha256Hex(secret) }; };
@@ -13,6 +13,16 @@ export const projectAgentCanWrite = (user: UserRecord, grants: Grant[]) =>
 
 export function projectAgentDocument(record: ProjectAgentRecord, sessionId: string): DocumentAgentRecord {
   return { ...record, id: `agt_${sha256Hex(`${record.id}:${sessionId}`).slice(0, 16)}`, sessionId, projectAgentId: record.id };
+}
+
+export function accountAgentDocument(record: AccountAgentRecord, session: Pick<SessionRecord, 'id' | 'projectId'>): DocumentAgentRecord {
+  return {
+    ...record,
+    id: `agt_${sha256Hex(`${record.id}:${session.id}`).slice(0, 16)}`,
+    projectId: session.projectId,
+    sessionId: session.id,
+    accountAgentId: record.id,
+  };
 }
 
 export async function projectAgentStanding(store: Store, record: ProjectAgentRecord) {
@@ -29,21 +39,34 @@ export async function projectAgentStanding(store: Store, record: ProjectAgentRec
 }
 
 export async function agentStanding(store: Store, record: DocumentAgentRecord) {
-  const invitation = record.projectAgentId ? await store.getProjectAgent(record.projectAgentId) : null;
-  const current = record.projectAgentId ? (invitation ? projectAgentDocument(invitation, record.sessionId) : null) : await store.getDocumentAgent(record.id);
+  let current: DocumentAgentRecord | null = null;
+  if (record.accountAgentId) {
+    const [account, targetSession] = await Promise.all([
+      store.getAccountAgent(record.accountAgentId),
+      store.getSession(record.sessionId),
+    ]);
+    current = account && targetSession ? accountAgentDocument(account, targetSession) : null;
+  } else if (record.projectAgentId) {
+    const invitation = await store.getProjectAgent(record.projectAgentId);
+    current = invitation ? projectAgentDocument(invitation, record.sessionId) : null;
+  } else {
+    current = await store.getDocumentAgent(record.id);
+  }
   if (current?.id !== record.id) return null;
   if (!current || current.revokedAt || !Number.isFinite(Date.parse(current.expiresAt)) || Date.parse(current.expiresAt) <= Date.now()) return null;
   const [creator, session, project, creatorSeat, grants] = await Promise.all([
     store.getUser(current.createdBy), store.getSession(current.sessionId), store.getProject(current.projectId),
     store.getProjectMember(current.projectId, current.createdBy), store.listGrants(),
   ]);
-  if (!creator || creator.disabledAt || current.userId !== current.createdBy || !session || session.deletedAt || session.toolId !== 'design'
+  if (!creator || creator.disabledAt || current.userId !== current.createdBy || !session || session.deletedAt
     || !project || session.projectId !== current.projectId
     || !accessAtLeast(effectiveProjectAccess(creator, project, creatorSeat, grants), 'viewer')
     || !mayJoinCollab(principalOf(creator), grants)) return null;
+  const principal = principalOf(creator);
+  if (!evaluate(principal, 'session.view', [`session:${session.id}`, `project:${project.id}`, '*'], grants)) return null;
   const mayEdit = current.role === 'editor' && current.userId === current.createdBy && !project.archivedAt
     && accessAtLeast(effectiveProjectAccess(creator, project, creatorSeat, grants), 'editor')
-    && mayEditCollab(principalOf(creator), grants);
+    && mayEditCollab(principal, grants);
   return { record: current, creator, agent: creator, session, project, mayEdit, grants };
 }
 
