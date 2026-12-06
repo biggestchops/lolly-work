@@ -24,7 +24,7 @@ export function createAgentRooms(d: Dependencies): AgentRoomBridge & { close(): 
   const seats = new Map<string, Seat>(), opening = new Map<string, Promise<Seat>>();
   let closed = false, timer: ReturnType<typeof setInterval> | undefined;
   async function disconnect(id: string): Promise<void> {
-    const related = [...seats.values()].filter(seat => seat.record.projectAgentId === id);
+    const related = [...seats.values()].filter(seat => seat.record.projectAgentId === id || seat.record.accountAgentId === id);
     if (related.length) { await Promise.all(related.map(seat => disconnect(seat.record.id))); return; }
     const seat = seats.get(id); if (!seat) return;
     seats.delete(id); seat.room.leave(seat.member.id);
@@ -57,7 +57,7 @@ export function createAgentRooms(d: Dependencies): AgentRoomBridge & { close(): 
         throw new Error('AGENT_REVOKED');
       }
       const frames: ServerFrame[] = [];
-      const member: RoomMember = { id: `agent_${record.id}`, userId: standing.agent.id, agentId: record.projectAgentId ?? record.id, name: `${record.label} · ${displayName(standing.creator)}’s agent`,
+      const member: RoomMember = { id: `agent_${record.id}`, userId: standing.agent.id, agentId: record.accountAgentId ?? record.projectAgentId ?? record.id, name: `${record.label} · ${displayName(standing.creator)}’s agent`,
         role: standing.mayEdit && room.writerCount() < WRITER_CAP && room.writerCountFor(standing.creator.id) < WRITER_CAP_PER_USER ? 'writer' : 'observer',
         opVersion: CANVAS_OP_VERSION, presenceVersion: 1, interactionVersion: 1,
         send: frame => { if (frames.length >= 256) frames.shift(); frames.push(frame); },
@@ -72,7 +72,7 @@ export function createAgentRooms(d: Dependencies): AgentRoomBridge & { close(): 
     try { return await create; } finally { opening.delete(record.id); }
   }
   return {
-    connected: id => seats.has(id) || [...seats.values()].some(seat => seat.record.projectAgentId === id), disconnect,
+    connected: id => seats.has(id) || [...seats.values()].some(seat => seat.record.projectAgentId === id || seat.record.accountAgentId === id), disconnect,
     async read(record) {
       const seat = await seatOf(record);
       const current = await seat.room.readCurrent(seat.member);
