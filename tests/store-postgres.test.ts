@@ -342,7 +342,8 @@ test('migration 0100: a token may ask for approval, a person who asked still blo
       await assert.rejects(seed.query('insert into approvals (id, state, step_index, created_by, created_at, doc) values ($1, $2, 0, $3, now(), $4::jsonb)',
         ['apr_old_token', 'in_review', 'svc_old', JSON.stringify(ask('apr_old_token', 'svc_old'))]), /foreign key/, 'the defect: 0002 refused a token');
     } finally { await seed.end(); }
-    assert.deepEqual(await runMigrations(target), ['0100_approval_token_requesters.sql']);
+    // 0100 is applied first; any later migration follows it in the same upgrade.
+    assert.equal((await runMigrations(target))[0], '0100_approval_token_requesters.sql');
   };
   await withFreshPostgres(url!, async (store) => {
     const admin = new pg.Client({ connectionString: url });

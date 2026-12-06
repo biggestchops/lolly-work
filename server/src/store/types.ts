@@ -637,6 +637,9 @@ export interface DocumentAgentRecord {
 /** One member delegates their current access to a named agent in one project. */
 export type ProjectAgentRecord = Omit<DocumentAgentRecord, 'sessionId' | 'projectAgentId'>;
 
+/** One member delegates their current access across the instance to a named agent (migration 0101). */
+export type AccountAgentRecord = Omit<ProjectAgentRecord, 'projectId'>;
+
 /** A person's explicit role on one project (plans/74, migration 0040). The
  *  project's owner never has one. viewer reads, commenter also comments
  *  (migration 0060), editor also writes sessions, manager also renames,
@@ -2062,6 +2065,13 @@ export interface Store extends OidcLogoutStore, RenderStore, RenderApiStore, Bra
   findProjectAgentByHash(hash: string): Promise<ProjectAgentRecord | null>;
   listProjectAgents(projectId: string): Promise<ProjectAgentRecord[]>;
   revokeProjectAgent(id: string, at: string): Promise<void>;
+  /** Counts against the same 16 live keys per creator as document and project keys. */
+  createAccountAgent(record: AccountAgentRecord): Promise<boolean>;
+  getAccountAgent(id: string): Promise<AccountAgentRecord | null>;
+  findAccountAgentByHash(hash: string): Promise<AccountAgentRecord | null>;
+  /** One member's own account invitations, oldest first. */
+  listAccountAgents(userId: string): Promise<AccountAgentRecord[]>;
+  revokeAccountAgent(id: string, at: string): Promise<void>;
   /** Creation and its retry receipt commit together; retries never replace an edited session. */
   createAgentSession(session: SessionRecord, agentId: string, requestId: string, digest: string): Promise<'created' | 'replayed' | 'conflict' | 'refused'>;
   /** Every project this user is an explicit member of: one read for a list. */

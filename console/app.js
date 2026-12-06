@@ -1000,7 +1000,9 @@ function activityLine(item, names) {
     case 'render.denied': push('was blocked from ', p.toolId ? actToolObj(p.toolId) : 'a render', p.code ? ` (${p.code})` : ''); break;
     case 'agent.invite':
     case 'agent.project-invite': push('invited ', bold(p.agentLabel || 'an agent'), ' to ', s?.type === 'session' ? actSessionObj(s.id) : s ? actProjectObj(s.id) : 'a project'); break;
+    case 'agent.account-invite': push('invited ', bold(p.agentLabel || 'an agent'), ' to act across their whole account'); break;
     case 'agent.revoke':
+    case 'agent.account-revoke':
     case 'agent.project-revoke': push('revoked ', bold(p.agentLabel || 'an agent'), '’s invitation'); break;
     case 'agent.connect': push('connected to ', s?.type === 'session' ? actSessionObj(s.id, 'design') : s ? actProjectObj(s.id) : 'the workspace'); break;
     case 'agent.disconnect': push('disconnected from ', s?.type === 'session' ? actSessionObj(s.id, 'design') : s ? actProjectObj(s.id) : 'the workspace'); break;
@@ -1403,7 +1405,7 @@ async function viewAgents(main) {
       el('td', {}, a.invitedBy ? actUserObj(a.invitedBy.id, { [a.invitedBy.id]: a.invitedBy.name }) : 'Former member'),
       el('td', {}, ...(a.project ? [el('a', { href: lollyHref(`/#/p?team=${encodeURIComponent(a.project.id)}`) }, a.project.name)] : ['Unavailable project']),
         ...(a.session ? [el('div', { class: 'muted' }, el('a', { href: lollySessionHref(a.session.id) }, a.session.name))] : [])),
-      el('td', {}, a.role ? `${a.role === 'editor' ? 'Editor' : 'Viewer'} · ${a.scope === 'document' ? 'document' : 'project'}` : 'Unknown'),
+      el('td', {}, a.role ? `${a.role === 'editor' ? 'Editor' : 'Viewer'} · ${a.scope === 'document' ? 'document' : a.scope === 'account' ? 'whole account' : 'project'}` : 'Unknown'),
       el('td', {}, el('span', { class: 'agent-state', title: 'Current access is checked again on every tool call.' }, AGENT_STATUS[a.status] || a.status),
         el('div', { class: 'muted' }, a.connected === null ? 'Room presence unavailable' : a.connected ? 'In a document room' : 'Not in a document room'),
         ...(a.expiresAt ? [el('div', { class: 'muted' }, `Expires ${new Date(a.expiresAt).toLocaleString()}`)] : [])),

@@ -87,5 +87,6 @@
   "0097_programme_rights_choices.sql": "additive",
   "0098_instance_defaults.sql": "additive",
   "0099_company_kits.sql": "additive",
-  "0100_approval_token_requesters.sql": "maintenance"
+  "0100_approval_token_requesters.sql": "maintenance",
+  "0101_account_agents.sql": "additive"
 }
