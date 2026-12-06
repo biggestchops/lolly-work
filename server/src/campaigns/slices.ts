@@ -45,10 +45,27 @@ export function matchSliceCells(
 
 export function computeSliceDigest(cells: readonly CampaignCellRecord[]): string {
   const ordered = [...cells].sort((a, b) => a.cellKey.localeCompare(b.cellKey));
-  return sha256Hex(canonicalJson(ordered.map((c) => ({
-    cellKey: c.cellKey,
-    dependencyHash: c.dependencyHash,
-  }))));
+  return sha256Hex(canonicalJson(ordered.map((c) => {
+    const ed = c.editorial;
+    const editorialRelevant = ed && (
+      ed.title || ed.postCopy || ed.altText || ed.ctaLabel || ed.utmUrl || (ed.hashtags && ed.hashtags.length > 0)
+    )
+      ? {
+          title: ed.title ?? '',
+          postCopy: ed.postCopy ?? '',
+          altText: ed.altText ?? '',
+          ctaLabel: ed.ctaLabel ?? '',
+          utmUrl: ed.utmUrl ?? '',
+          hashtags: ed.hashtags ?? [],
+        }
+      : undefined;
+    return {
+      cellKey: c.cellKey,
+      dependencyHash: c.dependencyHash,
+      ...(editorialRelevant ? { editorial: editorialRelevant } : {}),
+      ...(c.publishAt ? { publishAt: c.publishAt } : {}),
+    };
+  })));
 }
 
 export function carryForwardSliceApprovals(params: {

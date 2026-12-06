@@ -53,6 +53,14 @@ import type { BrandPageStore } from '../brand-pages/types.ts';
 import type { BrandEditStore } from '../brand/edit-store.ts';
 import type { UploadStore } from '../uploads/scoped.ts';
 import type { CampaignAndTriggerStore } from '../campaigns/store.ts';
+export type {
+  CampaignCellEditorial,
+  CampaignCellRecord,
+  CampaignCellScheduleStatus,
+  CampaignEditionRecord,
+  CampaignRecord,
+  CampaignSliceApprovalRecord,
+} from '../campaigns/types.ts';
 import type { SocialStore } from '../comments/social-store.ts';
 import type { ProjectFileLimits, ProjectFileRecord, ProjectFileReservation } from '../projects/files.ts';
 import type { ProjectAccess } from '../rbac/project-access.ts';

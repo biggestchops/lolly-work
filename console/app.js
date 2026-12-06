@@ -9269,6 +9269,7 @@ const NAV_ICONS = {
   providers: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/>',
   tools: '<line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/>',
   projects: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/>',
+  campaigns: '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01"/>',
   approvals: '<path d="M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76z"/><path d="m9 12 2 2 4-4"/>',
   messages: '<path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
   audit: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
@@ -9401,6 +9402,217 @@ async function viewVerify(main, params) {
   }
 }
 
+async function viewCampaigns(main, params) {
+  let selectedCampaignId = params?.get?.('campaignId') ?? '';
+  let selectedChannel = params?.get?.('channel') ?? '';
+  let selectedStatus = params?.get?.('status') ?? '';
+  let mintedFeed = null;
+
+  const statusToneClass = (status) => {
+    if (status === 'published' || status === 'approved') return 'status live';
+    if (status === 'scheduled' || status === 'in-review' || status === 'ready') return 'status review';
+    if (status === 'expired' || status === 'needs-fix') return 'status expired';
+    if (status === 'withdrawn') return 'status revoked';
+    return 'status';
+  };
+
+  const approvalLabel = (state) => {
+    if (state === 'approved') return 'Approved slice';
+    if (state === 'pending') return 'Pending approval';
+    if (state === 'stale') return 'Stale approval';
+    if (state === 'rejected') return 'Rejected';
+    if (state === 'withdrawn') return 'Withdrawn';
+    return 'No slice review';
+  };
+
+  const formatDayLabel = (dayKey) => {
+    if (dayKey === 'unscheduled') return 'Unscheduled slots';
+    const d = new Date(`${dayKey}T00:00:00Z`);
+    if (!Number.isFinite(d.getTime())) return dayKey;
+    return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  };
+
+  const host = el('div');
+  main.append(
+    el('h1', {}, 'Campaigns'),
+    el('p', { class: 'sub' }, 'Content calendar slots, slice approvals, live calendar feeds, and scheduled social publishing.'),
+    host,
+  );
+
+  async function refreshCalendar() {
+    const q = new URLSearchParams();
+    if (selectedCampaignId) q.set('campaignId', selectedCampaignId);
+    if (selectedChannel) q.set('channel', selectedChannel);
+    if (selectedStatus) q.set('status', selectedStatus);
+    const qs = q.toString();
+    const data = await api(`/api/v1/campaigns/calendar${qs ? `?${qs}` : ''}`);
+    const campaigns = Array.isArray(data?.campaigns) ? data.campaigns : [];
+    const items = Array.isArray(data?.items) ? data.items : [];
+
+    const campaignSelect = el('select', {
+      'aria-label': 'Filter by campaign',
+      onchange: (e) => {
+        selectedCampaignId = e.target.value;
+        mintedFeed = null;
+        void refreshCalendar();
+      },
+    },
+      el('option', { value: '' }, 'All campaigns'),
+      ...campaigns.map((c) => el('option', { value: c.id, selected: c.id === selectedCampaignId ? 'selected' : null }, c.name)));
+
+    const channelOptions = ['bluesky', 'mastodon', 'linkedin', 'discord', 'instagram', 'x', 'youtube', 'general'];
+    const channelSelect = el('select', {
+      'aria-label': 'Filter by channel',
+      onchange: (e) => {
+        selectedChannel = e.target.value;
+        void refreshCalendar();
+      },
+    },
+      el('option', { value: '' }, 'All channels'),
+      ...channelOptions.map((ch) => el('option', { value: ch, selected: ch === selectedChannel ? 'selected' : null }, keyWords(ch))));
+
+    const statusOptions = ['planned', 'ready', 'in-review', 'approved', 'scheduled', 'published', 'needs-fix', 'expired', 'withdrawn'];
+    const statusSelect = el('select', {
+      'aria-label': 'Filter by status',
+      onchange: (e) => {
+        selectedStatus = e.target.value;
+        void refreshCalendar();
+      },
+    },
+      el('option', { value: '' }, 'All statuses'),
+      ...statusOptions.map((st) => el('option', { value: st, selected: st === selectedStatus ? 'selected' : null }, keyWords(st))));
+
+    let dispatchBtn = null;
+    if (canAction('delivery.create')) {
+      dispatchBtn = el('button', {
+        type: 'button',
+        class: 'primary',
+        onclick: async () => {
+          dispatchBtn.disabled = true;
+          try {
+            const out = await api('/api/v1/deliveries/dispatch-due', { method: 'POST', body: {} });
+            toast(`Dispatched ${out?.delivered ?? 0} of ${out?.checked ?? 0} due deliveries`);
+            await refreshCalendar();
+          } catch (err) {
+            toast(err.message || 'Could not dispatch due deliveries');
+            dispatchBtn.disabled = false;
+          }
+        },
+      }, 'Dispatch due');
+    }
+
+    const toolbar = el('div', { class: 'cal-toolbar' },
+      campaignSelect,
+      channelSelect,
+      statusSelect,
+      el('span', { class: 'cal-spacer' }),
+      dispatchBtn);
+
+    const feedCampaignId = selectedCampaignId || campaigns[0]?.id || '';
+    const activeFeedCampaign = campaigns.find((c) => c.id === feedCampaignId) ?? null;
+    let feedCard = null;
+    if (activeFeedCampaign) {
+      const mintToken = async (rotate) => {
+        try {
+          const out = await api(`/api/v1/campaigns/${encodeURIComponent(activeFeedCampaign.id)}/calendar-token`, {
+            method: 'POST',
+            body: { rotate },
+          });
+          mintedFeed = out;
+          toast(rotate ? 'Calendar feed token rotated' : 'Calendar feed link ready');
+          await refreshCalendar();
+        } catch (err) {
+          toast(err.message || 'Could not generate calendar feed link');
+        }
+      };
+
+      const feedInput = mintedFeed?.url
+        ? el('input', { type: 'text', readonly: 'readonly', value: mintedFeed.url, 'aria-label': 'Calendar subscription URL' })
+        : null;
+      const copyBtn = mintedFeed?.url
+        ? el('button', {
+            type: 'button',
+            onclick: async () => {
+              try {
+                await navigator.clipboard.writeText(mintedFeed.url);
+                toast('Calendar feed URL copied');
+              } catch {
+                feedInput?.select?.();
+              }
+            },
+          }, 'Copy URL')
+        : null;
+
+      feedCard = el('section', { class: 'card', 'aria-label': 'Calendar feed subscription' },
+        el('div', { class: 'appr-head' },
+          el('div', { class: 'appr-headmain' },
+            el('div', { class: 'appr-title' }, `Live .ics feed: ${activeFeedCampaign.name}`),
+            el('div', { class: 'muted', style: 'font-size:13px' }, 'Subscribe from any calendar client using a revocable feed token.')),
+          el('div', { class: 'chips' },
+            el('button', { type: 'button', onclick: () => void mintToken(false) }, 'Get .ics link'),
+            mintedFeed ? el('button', { type: 'button', onclick: () => void mintToken(true) }, 'Rotate token') : null)),
+        mintedFeed?.url ? el('div', { class: 'cal-feed-box' }, feedInput, copyBtn) : null);
+    }
+
+    if (!items.length) {
+      host.replaceChildren(
+        toolbar,
+        feedCard,
+        el('div', { class: 'card' },
+          el('p', { class: 'empty' }, campaigns.length
+            ? 'No calendar slots match the selected filters.'
+            : 'No campaigns have been synced yet. Sync a content calendar from Lolly or create a campaign through the API.')),
+      );
+      return;
+    }
+
+    const groups = new Map();
+    for (const slot of items) {
+      const anchor = slot.publishAt || slot.targetAt || '';
+      const dayKey = anchor && anchor.length >= 10 ? anchor.slice(0, 10) : 'unscheduled';
+      if (!groups.has(dayKey)) groups.set(dayKey, []);
+      groups.get(dayKey).push(slot);
+    }
+
+    const daySections = [...groups.entries()].map(([dayKey, daySlots]) =>
+      el('section', { class: 'cal-day-group' },
+        el('h2', { class: 'cal-day-head' }, formatDayLabel(dayKey)),
+        el('div', { class: 'cal-slot-list' },
+          ...daySlots.map((slot) => {
+            const ed = slot.editorial || {};
+            const channelBadge = el('span', { class: 'chip' }, keyWords(slot.channel || 'general'));
+            const statusBadge = el('span', { class: statusToneClass(slot.scheduleStatus) }, keyWords(slot.scheduleStatus || 'planned'));
+            const approvalBadge = el('span', { class: 'chip' }, approvalLabel(slot.approvalState));
+            const copyText = ed.postCopy || '';
+            const tagsText = Array.isArray(ed.hashtags) && ed.hashtags.length ? ed.hashtags.join(' ') : '';
+            return el('article', { class: 'appr-card' },
+              el('div', { class: 'appr-head' },
+                el('div', { class: 'appr-headmain' },
+                  el('div', { class: 'appr-title' }, slot.title || slot.cellKey),
+                  el('div', { class: 'cal-slot-meta' },
+                    el('span', {}, slot.campaignName || slot.campaignId),
+                    '·',
+                    el('span', { class: 'mono' }, `${slot.toolId}.${slot.format}`),
+                    slot.publishAt ? el('span', {}, `· Publish ${when(slot.publishAt)}${slot.timezone ? ` (${slot.timezone})` : ''}`) : null,
+                    slot.embargoUntil ? el('span', {}, `· Embargo until ${when(slot.embargoUntil)}`) : null,
+                    slot.destinationId ? el('span', {}, `· Target ${slot.destinationId}`) : null,
+                    slot.assignee ? el('span', {}, `· Assignee ${slot.assignee}`) : null)),
+                el('div', { class: 'chips' }, channelBadge, statusBadge, approvalBadge)),
+              copyText ? el('p', { class: 'cal-copy-preview' }, copyText) : null,
+              tagsText ? el('p', { class: 'muted', style: 'margin:6px 0 0;font-size:13px' }, tagsText) : null,
+              (ed.utmUrl || slot.publishedUrl)
+                ? el('div', { class: 'cal-slot-links' },
+                    ed.utmUrl ? el('a', { href: ed.utmUrl, target: '_blank', rel: 'noopener noreferrer' }, ed.ctaLabel ? `${ed.ctaLabel} ↗` : 'Campaign link ↗') : null,
+                    slot.publishedUrl ? el('a', { href: slot.publishedUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Published post ↗') : null)
+                : null);
+          }))));
+
+    host.replaceChildren(toolbar, feedCard, ...daySections);
+  }
+
+  await refreshCalendar();
+}
+
 const VIEWS = {
   setup: { title: 'Server setup', render: async main => {
     const editor = await setupView(main, { el, field, api });
@@ -9446,6 +9658,7 @@ const VIEWS = {
   messages: { title: 'Messages', render: viewMessages },
   audit: { title: 'Audit', render: viewAudit },
   projects: { title: 'Projects', render: viewProjects },
+  campaigns: { title: 'Campaigns', render: viewCampaigns },
   users: { title: 'People', render: viewUsers },
   contractors: { title: 'Contractors', render: viewContractors },
   programmes: { title: 'Partner programmes', render: viewProgrammes },
@@ -9495,7 +9708,7 @@ function brandLogoEl(cls) {
 }
 
 const NAV_GROUPS = [
-  { title: 'Workspace', ids: ['overview', 'projects', 'users', 'approvals', 'messages'] },
+  { title: 'Workspace', ids: ['overview', 'projects', 'campaigns', 'users', 'approvals', 'messages'] },
   { title: 'Assets & tools', ids: ['catalog', 'tools', 'design', 'brand-pages', 'providers'] },
   { title: 'Administration', collapsible: true, ids: ['programmes', 'contractors', 'links'] },
   { title: 'Monitoring', collapsible: true, ids: ['agents', 'activity', 'rooms', 'audit', 'fleet'] },
@@ -9503,6 +9716,7 @@ const NAV_GROUPS = [
   { title: 'Settings sections', searchOnly: true, ids: SETTINGS_ROUTES },
 ];
 const NAV_TERMS = {
+  campaigns: 'calendar social schedule publishing bluesky mastodon linkedin discord ics',
   catalog: 'catalog library images files', providers: 'providers integrations connectors assets',
   users: 'invite invitations accounts requests', grants: 'grants roles rights',
   tokens: 'api scim service provisioning credentials', instance: 'deployment configuration preferences',

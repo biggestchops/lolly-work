@@ -91,5 +91,6 @@
   "0101_account_agents.sql": "additive",
   "0102_first_experience.sql": "additive",
   "0103_campaigns_and_triggers.sql": "additive",
-  "0104_workspace_social_and_threads.sql": "additive"
+  "0104_workspace_social_and_threads.sql": "additive",
+  "0105_campaign_social_calendar.sql": "additive"
 }

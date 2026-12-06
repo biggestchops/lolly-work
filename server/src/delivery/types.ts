@@ -6,7 +6,19 @@
  * write, and a delivery is one immutable request to put one permitted file there.
  */
 
-export const DELIVERY_DESTINATION_KINDS = ['s3', 'webdav', 'https', 'brandfolder', 'cloudinary', 'optimizely-cmp', 'git-pr'] as const;
+export const DELIVERY_DESTINATION_KINDS = [
+  's3',
+  'webdav',
+  'https',
+  'brandfolder',
+  'cloudinary',
+  'optimizely-cmp',
+  'git-pr',
+  'bluesky',
+  'mastodon',
+  'linkedin',
+  'discord',
+] as const;
 export type DeliveryDestinationKind = (typeof DELIVERY_DESTINATION_KINDS)[number];
 
 export interface ConfigDeliveryDestination {
@@ -51,7 +63,19 @@ export type DeliveryState =
   | 'cancelled';
 
 export interface DeliveryProgress {
-  phase: 'creating' | 'created' | 'uploaded' | 'attached' | 'packet-creating' | 'packet-created' | 'committed' | 'pr-creating' | 'completed';
+  phase?:
+    | 'creating'
+    | 'created'
+    | 'uploaded'
+    | 'attached'
+    | 'packet-creating'
+    | 'packet-created'
+    | 'committed'
+    | 'pr-creating'
+    | 'session'
+    | 'blob-uploaded'
+    | 'media-uploaded'
+    | 'completed';
   remoteId?: string;
   taskAttached?: boolean;
   packetAssetId?: string;
@@ -59,6 +83,17 @@ export interface DeliveryProgress {
   commitSha?: string;
   branch?: string;
   prUrl?: string;
+  did?: string;
+  handle?: string;
+  blob?: Record<string, unknown>;
+  uri?: string;
+  cid?: string;
+  mediaId?: string;
+  statusId?: string;
+  url?: string;
+  assetUrn?: string;
+  postUrn?: string;
+  messageId?: string;
 }
 
 /** Durable history for one immutable file and destination request. */
@@ -114,7 +149,9 @@ export interface DeliveryPacketInput {
 export interface DeliveryInput {
   deliveryId: string;
   progress?: DeliveryProgress;
-  checkpoint?(progress: DeliveryProgress): Promise<void>;
+  providerProgress?: DeliveryProgress;
+  checkpoint?(progress: DeliveryProgress): Promise<void> | void;
+  onProgress?(progress: DeliveryProgress): Promise<void> | void;
   /** Recheck current authority immediately before a remote write. */
   authorize?(): Promise<void>;
   bytes: Uint8Array;
