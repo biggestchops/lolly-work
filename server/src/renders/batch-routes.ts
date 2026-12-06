@@ -1,7 +1,7 @@
 import { readJson, sendError, sendJson, type createRouter, type Handler } from '../api/router.ts';
 import { INERT_BYTE_HEADERS } from '../api/file-delivery.ts';
 import { RENDER_ARCHIVE_MAX_BYTES, archivePlan, writeBatchArchive } from './archive.ts';
-import { batchProgress, batchRequestHash, batchWire, newRenderBatch, parseBatchBinding, parseRenderBatchSpec, rowsFromBinding } from './batch.ts';
+import { batchHumanUserId, batchMessageId, batchProgress, batchRequestHash, batchWire, newRenderBatch, parseBatchBinding, parseRenderBatchSpec, rowsFromBinding } from './batch.ts';
 import { assertCallbackAllowed, parseRenderSpec } from './request.ts';
 import { principalFor, type RoutesDeps } from './routes.ts';
 import { RenderResourceError, type RenderBatchRecord, type RenderBatchSpec } from './types.ts';
@@ -125,7 +125,7 @@ export function registerRenderBatchRoutes(router: Pick<ReturnType<typeof createR
       'content-disposition': `attachment; filename="${batch.id}.json"`, 'cache-control': 'private, no-store',
     });
   }, { outputToken: true });
-  add('GET', '/:id/archive', async (principal, _req, res, ctx) => {
+  add('GET', '/:id/archive', async (principal, req, res, ctx) => {
     const batch = await find(ctx.params.id!, principal);
     await deps.authorize(principal, batch.request);
     const { progress } = batchProgress(batch);
@@ -133,6 +133,9 @@ export function registerRenderBatchRoutes(router: Pick<ReturnType<typeof createR
     const plan = archivePlan(batch);
     if (!plan.members) throw new RenderResourceError('BATCH_HAS_NO_OUTPUT', 409, 'no row of this batch has an output to archive');
     if (plan.bytes > RENDER_ARCHIVE_MAX_BYTES) throw new RenderResourceError('ARCHIVE_TOO_LARGE', 413, `this batch holds ${plan.bytes} bytes, more than one archive carries; download the rows from their own output URLs`);
+    const authed = await deps.authenticate(req);
+    const userId = authed ? batchHumanUserId(authed) : null;
+    if (userId) await store.ackMessage?.(batchMessageId(batch.id), userId);
     res.writeHead(200, { ...INERT_BYTE_HEADERS, 'content-type': 'application/zip', 'cache-control': 'private, no-store',
       'x-content-type-options': 'nosniff', 'content-disposition': `attachment; filename="${batch.id}.zip"` });
     // The status has gone out, so a failure from here closes the connection. A

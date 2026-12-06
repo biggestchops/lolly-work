@@ -208,11 +208,12 @@ test('messages about a request with a file name it, so a shell can open it; othe
   const approval = await created.json() as { id: string; exportReview: { fingerprint: string } };
   const inbox = async (cookie: string) => (await (await fetch(`${w.base}/api/v1/inbox`, { headers: { cookie } })).json() as { messages: Array<{ title: string; data?: Record<string, string> }> }).messages;
   const payload = { kind: 'export-review', approvalId: approval.id };
-  assert.deepEqual((await inbox(w.reviewer)).find(m => m.data?.approvalId === approval.id)?.data, payload, 'the nominee hears, with the id');
+  assert.deepEqual((await inbox(w.reviewer)).find(m => m.data?.approvalId === approval.id)?.data, { ...payload, stepIndex: '0' }, 'the nominee hears, with the id and step');
   const token = (await read(w, approval.id, w.reviewer)).headers.get('x-lolly-review-token')!;
   const decided = await json(w, `/api/v1/approvals/${approval.id}/act`, { action: 'approve', artifactFingerprint: approval.exportReview.fingerprint, reviewToken: token }, w.reviewer);
   assert.equal(decided.status, 200, await decided.clone().text());
-  assert.deepEqual((await inbox(w.author)).find(m => m.data?.approvalId === approval.id)?.data, payload, 'the requester hears, with the id');
+  assert.equal((await inbox(w.reviewer)).find(m => m.data?.approvalId === approval.id), undefined, 'acting clears the reviewer request from the inbox');
+  assert.deepEqual((await inbox(w.author)).find(m => m.data?.approvalId === approval.id)?.data, { ...payload, state: 'approved' }, 'the requester hears, with the id and state');
 
   const plain = await json(w, '/api/v1/approvals', { subjectType: 'asset', subjectRef: 'tool:qr-code', title: 'No file', chainId: 'brand', nominees: [reviewerId] }, w.author);
   assert.equal(plain.status, 201, await plain.clone().text());

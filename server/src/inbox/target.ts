@@ -38,6 +38,77 @@ export interface Message {
   startsAt?: string;
   endsAt?: string;
   dismissible?: boolean;
+  /** Whether this item waits on the reader's move (`'you'`) or is informational (`null`). */
+  awaits?: 'you' | null;
+}
+
+const TERMINAL_APPROVAL_STATES = new Set<string>([
+  'approved',
+  'rejected',
+  'withdrawn',
+  'live',
+  'returned',
+  'delivered',
+  'failed',
+  'cancelled',
+]);
+
+/**
+ * Resolve whether an inbox message waits on the reader's move (`'you'`) or is
+ * informational (`null`). Preserves an explicit `awaits` value when present.
+ */
+export function messageAwaits(msg: {
+  kind: Message['kind'] | 'comment';
+  severity: Message['severity'];
+  data?: Record<string, string>;
+  awaits?: 'you' | null;
+}): 'you' | null {
+  if (msg.awaits === 'you' || msg.awaits === null) return msg.awaits;
+  if (msg.kind === 'request' || msg.kind === 'share' || msg.kind === 'collab') return 'you';
+  if (msg.kind === 'comment') return msg.data?.['kind'] === 'comment-mention' ? 'you' : null;
+  if (msg.kind === 'approval') {
+    if (msg.severity === 'info') return null;
+    const state = msg.data?.['state'];
+    if (state && TERMINAL_APPROVAL_STATES.has(state)) return null;
+    return 'you';
+  }
+  if (msg.kind === 'notice') return msg.data?.['kind'] === 'batch-ready' ? 'you' : null;
+  return null;
+}
+
+/**
+ * End open reviewer request messages for an approval (`endsAt = now`),
+ * matching `retireRequestNotice` in `access/requests.ts`. When an approval
+ * advances to a later step without reaching a terminal state, only messages
+ * for completed steps are retired; when a quorum step stays open on the same
+ * step, the acting reviewer's copy is acknowledged.
+ */
+export async function retireApprovalNotices(
+  store: {
+    listMessages(): Promise<Message[]>;
+    putMessage(msg: Message): Promise<void>;
+    ackMessage(messageId: string, userId: string): Promise<void>;
+  },
+  approvalId: string,
+  opts: { completedBeforeStep?: number; actorId?: string; now?: Date } = {},
+): Promise<void> {
+  const nowMs = (opts.now ?? new Date()).getTime();
+  const nowIso = new Date(nowMs).toISOString();
+  for (const m of await store.listMessages()) {
+    if (m.kind !== 'approval' || m.data?.['approvalId'] !== approvalId) continue;
+    if (messageAwaits(m) !== 'you') continue;
+    if (m.endsAt && Date.parse(m.endsAt) <= nowMs) continue;
+    if (opts.completedBeforeStep === undefined) {
+      await store.putMessage({ ...m, endsAt: nowIso });
+      continue;
+    }
+    const msgStep = m.data?.['stepIndex'] !== undefined ? Number(m.data['stepIndex']) : 0;
+    if (Number.isFinite(msgStep) && msgStep < opts.completedBeforeStep) {
+      await store.putMessage({ ...m, endsAt: nowIso });
+    } else if (opts.actorId) {
+      await store.ackMessage(m.id, opts.actorId);
+    }
+  }
 }
 
 export interface ClientCtx {

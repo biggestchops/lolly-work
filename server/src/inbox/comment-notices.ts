@@ -46,7 +46,7 @@ export const MAX_TITLE_CHARS = 200;
 
 /** A comment notice as an inbox row: the same fields as every other inbox
  *  message, with its own `kind`. */
-export type CommentInboxMessage = Omit<Message, 'kind'> & { kind: 'comment' };
+export type CommentInboxMessage = Omit<Message, 'kind'> & { kind: 'comment'; awaits?: 'you' | null };
 
 export interface InboxNoticeDeps {
   store: Store;
@@ -138,6 +138,7 @@ export function noticeMessage(n: CommentNotice, ctx: {
     id: n.id,
     kind: 'comment',
     severity: 'info',
+    awaits: n.kind === 'mention' ? 'you' : null,
     audience: { users: [n.userId] },
     title: clip(title, MAX_TITLE_CHARS),
     body: latest === undefined ? NOTICE_GONE_BODY : clip(latest, NOTICE_EXCERPT_CHARS),

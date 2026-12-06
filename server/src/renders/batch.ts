@@ -1,3 +1,4 @@
+import type { Message } from '../inbox/target.ts';
 import { canonicalJson, randomId, sha256Hex } from '../lib/crypto.ts';
 import { checkInputs, newRender, parseRenderSpec, renderWire } from './request.ts';
 import { RenderResourceError, type RenderBatchBinding, type RenderBatchRecord, type RenderBatchSpec, type RenderRecord, type RenderSpec } from './types.ts';
@@ -138,4 +139,63 @@ export function batchWire(batch: RenderBatchRecord, summary = false): Record<str
     archiveUrl: `/api/v1/render-batches/${batch.id}/archive`,
     ...(!summary ? { rows: rows.map(({ key, render }) => ({ key, ...renderWire(render) })) } : {}),
   };
+}
+
+/** Deterministic inbox message ID for a completed render batch. */
+export const batchMessageId = (batchId: string): string => `msg_batch_${batchId}`;
+
+/** Extract the human user ID when a batch principal belongs to a signed-in person. */
+export function batchHumanUserId(principal: string): string | null {
+  if (!principal.startsWith('user:')) return null;
+  const id = principal.slice('user:'.length);
+  return id && !id.startsWith('svc_') ? id : null;
+}
+
+/** Build the idempotent inbox message for a finished render batch with outputs. */
+export function batchReadyMessageFromSummary(s: {
+  id: string;
+  userId: string;
+  toolId: string;
+  format: string;
+  succeeded: number;
+  total: number;
+  at?: string;
+}): Message {
+  const countLabel = s.succeeded === s.total
+    ? `${s.total} ${s.total === 1 ? 'file' : 'files'}`
+    : `${s.succeeded} of ${s.total} files`;
+  return {
+    id: batchMessageId(s.id),
+    kind: 'notice',
+    severity: 'action',
+    awaits: 'you',
+    audience: { users: [s.userId] },
+    title: `Batch ready: ${s.toolId} (${countLabel}, ${s.format.toUpperCase()})`.slice(0, 200),
+    cta: { label: 'Download', url: `/api/v1/render-batches/${s.id}/archive` },
+    data: {
+      kind: 'batch-ready',
+      batchId: s.id,
+      toolId: s.toolId,
+      format: s.format,
+      ...(s.at ? { at: s.at } : {}),
+    },
+    dismissible: true,
+  };
+}
+
+/** Build the batch-ready inbox message when a human-created batch finishes with outputs. */
+export function batchReadyMessage(batch: RenderBatchRecord): Message | null {
+  const userId = batchHumanUserId(batch.principal);
+  if (!userId) return null;
+  const { progress, finishedAt } = batchProgress(batch);
+  if (progress.done !== progress.total || progress.succeeded < 1) return null;
+  return batchReadyMessageFromSummary({
+    id: batch.id,
+    userId,
+    toolId: batch.request.toolId,
+    format: batch.request.format,
+    succeeded: progress.succeeded,
+    total: progress.total,
+    ...(finishedAt ? { at: finishedAt } : {}),
+  });
 }

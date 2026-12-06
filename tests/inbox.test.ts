@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { audienceMatches, compareVersions, targetedMessages, type Message } from '../server/src/inbox/target.ts';
+import { audienceMatches, compareVersions, messageAwaits, targetedMessages, type Message } from '../server/src/inbox/target.ts';
 import { createServer } from 'node:http';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -59,6 +59,25 @@ test('targeting excludes acked and out-of-window messages', () => {
   ];
   const out = targetedMessages(messages, { groups: [] }, new Set(['acked']), now);
   assert.deepEqual(out.map((m) => m.id), ['live', 'starts-now']);
+});
+
+test('messageAwaits classifies items waiting on the reader versus informational receipts', () => {
+  assert.equal(messageAwaits({ kind: 'request', severity: 'action', data: { kind: 'access-request' } }), 'you');
+  assert.equal(messageAwaits({ kind: 'share', severity: 'info', data: { kind: 'project-share' } }), 'you');
+  assert.equal(messageAwaits({ kind: 'collab', severity: 'action', data: { kind: 'collab-invite' } }), 'you');
+  assert.equal(messageAwaits({ kind: 'comment', severity: 'info', data: { kind: 'comment-mention' } }), 'you');
+  assert.equal(messageAwaits({ kind: 'comment', severity: 'info', data: { kind: 'comment-reply' } }), null);
+  assert.equal(messageAwaits({ kind: 'approval', severity: 'action', data: { approvalId: 'apr_1', stepIndex: '0' } }), 'you');
+  assert.equal(messageAwaits({ kind: 'approval', severity: 'info', data: { approvalId: 'apr_1' } }), null);
+  assert.equal(messageAwaits({ kind: 'approval', severity: 'action', data: { approvalId: 'apr_1', state: 'rejected' } }), null);
+  assert.equal(messageAwaits({ kind: 'approval', severity: 'action', data: { approvalId: 'apr_1', state: 'approved' } }), null);
+  assert.equal(messageAwaits({ kind: 'approval', severity: 'action', data: { assetId: 'inst/a', state: 'returned' } }), null);
+  assert.equal(messageAwaits({ kind: 'notice', severity: 'action', data: { kind: 'batch-ready', batchId: 'rbt_1' } }), 'you');
+  assert.equal(messageAwaits({ kind: 'notice', severity: 'info', data: { kind: 'welcome' } }), null);
+  assert.equal(messageAwaits({ kind: 'announcement', severity: 'info' }), null);
+  // Explicit awaits overrides default inference in either direction.
+  assert.equal(messageAwaits({ kind: 'announcement', severity: 'info', awaits: 'you' }), 'you');
+  assert.equal(messageAwaits({ kind: 'share', severity: 'info', awaits: null }), null);
 });
 
 // ── GET /api/v1/inbox over HTTP (plans/74 invite spec R5) ───────────────────
@@ -192,7 +211,7 @@ async function noticeLifecycle(store: Store) {
     assert.equal(first.body!.unread, 1);
     assert.match(mention!.id, /^cn_[0-9a-f]{24}$/);
     assert.deepEqual({ ...mention, data: { ...mention!.data, at: 'at' } }, {
-      id: mention!.id, kind: 'comment', severity: 'info', audience: { users: [w.id('cat')] },
+      id: mention!.id, kind: 'comment', severity: 'info', awaits: 'you', audience: { users: [w.id('cat')] },
       title: 'Ben mentioned you in Spring poster', body: `@Cat ${SECRET}`,
       cta: { label: 'Open thread', url: '/#/team/session?thread=t1' },
       data: { kind: 'comment-mention', sessionId: 'session', projectId: 'project', threadId: 't1', actorName: 'Ben', label: 'Spring poster', count: '1', at: 'at' },

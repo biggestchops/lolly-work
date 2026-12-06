@@ -169,7 +169,8 @@ export function registerCompanyKitRoutes(router: ReturnType<typeof createRouter>
         const line = `${actor.email} asked to ${action} the kit for ${company.name} on the "${step.name}" step.`;
         await store.putMessage({
           id: `msg_${randomId(8)}`, kind: 'approval', severity: 'action', audience: { groups: step.approvers.groups },
-          title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' }, dismissible: true,
+          title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' },
+          data: { approvalId: id, stepIndex: String(approval.stepIndex) }, dismissible: true,
         });
         const reviewers = (await store.listUsers()).filter((u) => !u.disabledAt && u.id !== actor.id && isEligible(step, u.groups));
         d.notifier.email(reviewers.map((u) => u.email), `Approval requested: ${title}`, `${line}\n\nReview: ${new URL(d.baseUrl).origin}/admin#/approvals`);
@@ -293,6 +294,7 @@ export function registerCompanyKitRoutes(router: ReturnType<typeof createRouter>
       body: applied ? 'Your kit change is live.'
         : approval.state === 'approved' ? 'The change was approved but could not be applied, so the kit did not change. Save the kit again.'
           : `The request was ${approval.state}, so the kit did not change.`,
+      data: { approvalId: approval.id, state: approval.state },
       dismissible: true,
     });
     d.notifier.event('approval.decided', { id: approval.id, title: approval.title, state: approval.state });

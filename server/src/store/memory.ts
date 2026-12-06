@@ -52,6 +52,7 @@ import type { AssetVersionRecord } from '../catalog/versions.ts';
 import type { ProviderRecord } from '../catalog/providers/types.ts';
 import type { DeliveryRecord } from '../delivery/types.ts';
 import { createMemoryPasskeys } from '../iam/passkeys/memory.ts';
+import { batchReadyMessage } from '../renders/batch.ts';
 import { createMemoryRenderStore } from '../renders/memory.ts';
 import { createMemoryBrandPageStore } from '../brand-pages/store.ts';
 import { createMemoryBrandEditStore } from '../brand/edit-store.ts';
@@ -320,6 +321,11 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
         return callback ? automationCallbackSummary(callback) : null;
       },
       deliveryNamesRender: (id) => [...deliveries.values()].some((delivery) => delivery.sourceRenderId === id),
+      putBatchReadyMessage(batch) {
+        const msg = batchReadyMessage(batch);
+        const userId = msg?.audience.users?.[0];
+        if (msg && userId && userById(userId)) messages.set(msg.id, msg);
+      },
     }),
     ...createMemoryRenderApiStore(),
     ...brandPages,
@@ -1324,6 +1330,7 @@ export function createMemoryStore(seed?: { grants?: Grant[]; overlays?: ToolOver
       messages.set(msg.id, msg);
     },
     async ackMessage(messageId, userId) {
+      if (!messages.has(messageId) || !userById(userId)) return;
       const set = acks.get(userId) ?? new Set<string>();
       set.add(messageId);
       acks.set(userId, set);

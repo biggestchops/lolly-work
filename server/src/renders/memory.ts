@@ -9,6 +9,8 @@ export interface MemoryRenderStoreLinks {
   callbackSummary(id: string): AutomationCallbackSummary | null;
   /** Whether a delivery names this render, which keeps its output. */
   deliveryNamesRender(id: string): boolean;
+  /** Store an inbox message when a user-created render batch finishes. */
+  putBatchReadyMessage?(batch: RenderBatchRecord): void;
 }
 
 const TERMINAL: readonly RenderRecord['state'][] = ['succeeded', 'failed', 'cancelled'];
@@ -20,14 +22,14 @@ export function createMemoryRenderStore(links?: MemoryRenderStoreLinks): RenderS
   const clone = structuredClone;
   /** Match Postgres: the write that makes a render, or the last row of a batch,
    *  terminal also stores the callback that announces it. */
-  const finished = (rendered: RenderRecord[]): void => {
+  const finished = (rendered: RenderRecord[], notifyReady = false): void => {
     for (const r of rendered) if (r.request.callbackUrl) links?.appendCallback({ renderId: r.id }, r.principal, r.request.callbackUrl);
     const ids = new Set(rendered.map((r) => r.id));
     for (const batch of batches.values()) {
-      if (!batch.request.callbackUrl || !batch.rows.some((row) => ids.has(row.render.id))) continue;
-      if (batch.rows.every((row) => TERMINAL.includes(records.get(row.render.id)!.state))) {
-        links?.appendCallback({ renderBatchId: batch.id }, batch.principal, batch.request.callbackUrl);
-      }
+      if (!batch.rows.some((row) => ids.has(row.render.id))) continue;
+      if (!batch.rows.every((row) => TERMINAL.includes(records.get(row.render.id)!.state))) continue;
+      if (batch.request.callbackUrl) links?.appendCallback({ renderBatchId: batch.id }, batch.principal, batch.request.callbackUrl);
+      if (notifyReady) links?.putBatchReadyMessage?.(snapshot(batch));
     }
   };
   const held = (id: string, token: string): RenderRecord | undefined => {
@@ -176,7 +178,7 @@ export function createMemoryRenderStore(links?: MemoryRenderStoreLinks): RenderS
           r.state = 'queued'; r.availableAt = new Date(Date.now() + outcome.retryAfterMs).toISOString();
         } else { r.state = 'failed'; r.finishedAt = r.updatedAt; }
       }
-      if (TERMINAL.includes(r.state)) finished([r]);
+      if (TERMINAL.includes(r.state)) finished([r], true);
       return true;
     },
     async renderQueue() {

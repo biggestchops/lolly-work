@@ -9,7 +9,7 @@ import { registerRenderBatchRoutes } from './batch-routes.ts';
 import { evidenceHash, renderIdentity } from '../render/evidence.ts';
 
 export interface RoutesDeps {
-  store: RenderStore;
+  store: RenderStore & { ackMessage?: (messageId: string, userId: string) => Promise<void> };
   blobs: BlobStore;
   authenticate(req: IncomingMessage): Promise<string | null>;
   authorize(principal: string, request: RenderSpec): Promise<void>;

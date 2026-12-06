@@ -277,7 +277,8 @@ export function createCompanyProfiles(d: CompanyProfileDeps) {
       const line = `${actor.email} changed the details of ${company.name} and asked for review on the "${step.name}" step.`;
       await store.putMessage({
         id: `msg_${randomId(8)}`, kind: 'approval', severity: 'action', audience: { groups: step.approvers.groups },
-        title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' }, dismissible: true,
+        title: `Approval requested: ${title}`, body: line, cta: { label: 'Review', url: '/admin#/approvals' },
+        data: { approvalId, stepIndex: String(approval.stepIndex) }, dismissible: true,
       });
       const reviewers = (await store.listUsers()).filter((u) => !u.disabledAt && u.id !== actor.id && isEligible(step, u.groups));
       d.notifier.email(reviewers.map((u) => u.email), `Approval requested: ${title}`, `${line}\n\nReview it: ${new URL(d.baseUrl).origin}/admin#/approvals`);
@@ -318,6 +319,7 @@ export function createCompanyProfiles(d: CompanyProfileDeps) {
       id: `msg_${randomId(8)}`, kind: 'approval', severity: applied ? 'info' : 'action', audience: { users: [approval.createdBy] },
       title: applied ? 'Company details updated' : 'Company details not changed',
       body: applied ? 'Your change is on every piece from now on.' : `The request was ${approval.state}, so nothing changed.`,
+      data: { approvalId: approval.id, state: approval.state },
       dismissible: true,
     });
     d.notifier.event('approval.decided', { id: approval.id, title: approval.title, state: approval.state });

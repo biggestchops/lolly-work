@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createRouter, readJson, sendError, sendJson } from '../api/router.ts';
 import { randomId } from '../lib/crypto.ts';
 import { accessAtLeast, type ProjectAccess } from '../rbac/project-access.ts';
+import { shareMessageId } from './sharing.ts';
 import type { ProjectRecord, Store, UserRecord } from '../store/types.ts';
 
 interface Dependencies {
@@ -25,8 +26,12 @@ export function registerProjectFolderRoutes(router: ReturnType<typeof createRout
   }
   const nameOf = (value: unknown) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 200 && !/[\u0000-\u001f]/.test(value) ? value.trim() : null;
   router.add('GET', '/api/v1/projects/:id/folders', async (req, res, ctx) => {
-    if (!await gate(req, res, ctx.params.id!)) return;
-    sendJson(res, 200, { folders: await d.store.listProjectFolders(ctx.params.id!) }, { 'cache-control': 'private, no-store' });
+    const admitted = await gate(req, res, ctx.params.id!);
+    if (!admitted) return;
+    if (admitted.user?.id && !admitted.user.id.startsWith('svc_')) {
+      await d.store.ackMessage(shareMessageId(admitted.project.id, admitted.user.id), admitted.user.id);
+    }
+    sendJson(res, 200, { folders: await d.store.listProjectFolders(admitted.project.id) }, { 'cache-control': 'private, no-store' });
   });
   router.add('POST', '/api/v1/projects/:id/folders', async (req, res, ctx) => {
     const admitted = await gate(req, res, ctx.params.id!, true); if (!admitted) return;
