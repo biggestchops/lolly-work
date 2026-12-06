@@ -10366,7 +10366,7 @@ export function buildApp(deps: AppDeps): App {
   router.add('GET', '/api/v1/policy/first-experience', async (req, res) => {
     if (!(await requireAction(req, res, 'policy.edit'))) return;
     sendJson(res, 200, await firstExperienceWire(), { 'cache-control': 'no-store' });
-  });
+  }, { delivery: 'person-private' });
 
   router.add('PUT', '/api/v1/policy/first-experience', async (req, res) => {
     const user = await requireAction(req, res, 'policy.edit');
