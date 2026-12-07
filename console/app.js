@@ -26,6 +26,7 @@ import { dayBound, localDateValue, zoneName } from './lifecycle-dates.js';
 import { renderDocPathChoices } from './docs-path-chooser.js';
 import { releaseCard, shouldShowBanner, updateNotice } from './update-notice.js';
 import { renderFirstExperienceView } from './first-experience.js';
+import { mountConsoleSpotlight, installSpatialFocusNav } from './spotlight.js';
 
 const $app = document.getElementById('app');
 const $tip = document.getElementById('tip');
@@ -141,6 +142,34 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 const fmt = (n) => n >= 10_000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` : String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+function svgIcon(paths, cls = 'nav-ico', strokeWidth = '1.75') {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const attrs = {
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': strokeWidth,
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  };
+  if (cls) attrs.class = cls;
+  for (const [k, v] of Object.entries(attrs)) s.setAttribute(k, v);
+  s.innerHTML = paths;
+  return s;
+}
+
+const _copyTimers = new WeakMap();
+function flashCopied(btn, idleLabel = 'Copy', copiedLabel = 'Copied \u2713') {
+  clearTimeout(_copyTimers.get(btn));
+  btn.textContent = copiedLabel;
+  btn.classList.add('is-copied');
+  _copyTimers.set(btn, setTimeout(() => {
+    btn.textContent = idleLabel;
+    btn.classList.remove('is-copied');
+  }, 1600));
+}
 
 // Tabs use the shell's segmented-control vocabulary, with independent panels
 // so switching tasks never drops typed filters or selection.
@@ -8741,9 +8770,8 @@ function docCodeBlock(source, lang = '') {
     onclick: async () => {
       try {
         await navigator.clipboard?.writeText(copyPayload);
-        copyBtn.textContent = 'Copied';
+        flashCopied(copyBtn, 'Copy', 'Copied \u2713');
         announce('Copied to clipboard');
-        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
       } catch {
         announce('Copy unavailable');
       }
@@ -9286,17 +9314,7 @@ const NAV_ICONS = {
   docs: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8"/><path d="M8 11h6"/>',
 };
 function navIcon(id) {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('class', 'nav-ico');
-  s.setAttribute('viewBox', '0 0 24 24');
-  s.setAttribute('fill', 'none');
-  s.setAttribute('stroke', 'currentColor');
-  s.setAttribute('stroke-width', '1.75');
-  s.setAttribute('stroke-linecap', 'round');
-  s.setAttribute('stroke-linejoin', 'round');
-  s.setAttribute('aria-hidden', 'true');
-  s.innerHTML = NAV_ICONS[{ setup: 'instance', tokens: 'grants', chains: 'approvals', 'brand-pages': 'brandPages' }[id] ?? id] ?? '';
-  return s;
+  return svgIcon(NAV_ICONS[{ setup: 'instance', tokens: 'grants', chains: 'approvals', 'brand-pages': 'brandPages' }[id] ?? id] ?? '');
 }
 
 // ── verify (client-side C2PA) ─────────────────────────────────────────────────
@@ -9501,12 +9519,35 @@ async function viewCampaigns(main, params) {
       }, 'Dispatch due');
     }
 
+    const hasActiveFilter = Boolean(selectedCampaignId || selectedChannel || selectedStatus);
+    const clearFilters = () => {
+      selectedCampaignId = '';
+      selectedChannel = '';
+      selectedStatus = '';
+      mintedFeed = null;
+      void refreshCalendar();
+    };
+    const clearFilterBtn = hasActiveFilter
+      ? el('button', { type: 'button', class: 'btn', onclick: clearFilters }, 'Clear filters')
+      : null;
+
     const toolbar = el('div', { class: 'cal-toolbar' },
       campaignSelect,
       channelSelect,
       statusSelect,
+      clearFilterBtn,
       el('span', { class: 'cal-spacer' }),
       dispatchBtn);
+
+    const readyCount = items.filter((s) => ['scheduled', 'ready', 'approved'].includes(s.scheduleStatus)).length;
+    const attentionCount = items.filter((s) => ['in-review', 'needs-fix', 'expired'].includes(s.scheduleStatus) || s.approvalState === 'pending' || s.approvalState === 'stale').length;
+    const publishedCount = items.filter((s) => s.scheduleStatus === 'published').length;
+    const summaryTiles = campaigns.length ? el('div', { class: 'grid tiles' },
+      tile('Calendar slots', fmt(items.length)),
+      tile('Scheduled & ready', fmt(readyCount)),
+      tile('In review / attention', fmt(attentionCount)),
+      tile('Published', fmt(publishedCount)),
+    ) : null;
 
     const feedCampaignId = selectedCampaignId || campaigns[0]?.id || '';
     const activeFeedCampaign = campaigns.find((c) => c.id === feedCampaignId) ?? null;
@@ -9535,6 +9576,7 @@ async function viewCampaigns(main, params) {
             onclick: async () => {
               try {
                 await navigator.clipboard.writeText(mintedFeed.url);
+                flashCopied(copyBtn, 'Copy URL', 'Copied \u2713');
                 toast('Calendar feed URL copied');
               } catch {
                 feedInput?.select?.();
@@ -9547,7 +9589,7 @@ async function viewCampaigns(main, params) {
         el('div', { class: 'appr-head' },
           el('div', { class: 'appr-headmain' },
             el('div', { class: 'appr-title' }, `Live .ics feed: ${activeFeedCampaign.name}`),
-            el('div', { class: 'muted', style: 'font-size:13px' }, 'Subscribe from any calendar client using a revocable feed token.')),
+            el('div', { class: 'muted' }, 'Subscribe from any calendar client using a revocable feed token.')),
           el('div', { class: 'chips' },
             el('button', { type: 'button', onclick: () => void mintToken(false) }, 'Get .ics link'),
             mintedFeed ? el('button', { type: 'button', onclick: () => void mintToken(true) }, 'Rotate token') : null)),
@@ -9555,14 +9597,16 @@ async function viewCampaigns(main, params) {
     }
 
     if (!items.length) {
-      host.replaceChildren(
+      host.replaceChildren(...[
+        summaryTiles,
         toolbar,
         feedCard,
         el('div', { class: 'card' },
           el('p', { class: 'empty' }, campaigns.length
             ? 'No calendar slots match the selected filters.'
-            : 'No campaigns have been synced yet. Sync a content calendar from Lolly or create a campaign through the API.')),
-      );
+            : 'No campaigns have been synced yet. Sync a content calendar from Lolly or create a campaign through the API.'),
+          hasActiveFilter ? el('p', {}, el('button', { type: 'button', class: 'btn', onclick: clearFilters }, 'Show all slots')) : null),
+      ].filter(Boolean));
       return;
     }
 
@@ -9599,7 +9643,7 @@ async function viewCampaigns(main, params) {
                     slot.assignee ? el('span', {}, `· Assignee ${slot.assignee}`) : null)),
                 el('div', { class: 'chips' }, channelBadge, statusBadge, approvalBadge)),
               copyText ? el('p', { class: 'cal-copy-preview' }, copyText) : null,
-              tagsText ? el('p', { class: 'muted', style: 'margin:6px 0 0;font-size:13px' }, tagsText) : null,
+              tagsText ? el('p', { class: 'muted cal-hashtags' }, tagsText) : null,
               (ed.utmUrl || slot.publishedUrl)
                 ? el('div', { class: 'cal-slot-links' },
                     ed.utmUrl ? el('a', { href: ed.utmUrl, target: '_blank', rel: 'noopener noreferrer' }, ed.ctaLabel ? `${ed.ctaLabel} ↗` : 'Campaign link ↗') : null,
@@ -9607,7 +9651,7 @@ async function viewCampaigns(main, params) {
                 : null);
           }))));
 
-    host.replaceChildren(toolbar, feedCard, ...daySections);
+    host.replaceChildren(...[summaryTiles, toolbar, feedCard, ...daySections].filter(Boolean));
   }
 
   await refreshCalendar();
@@ -9643,7 +9687,10 @@ const VIEWS = {
   instance: { title: 'Settings', render: viewInstance },
   design: { title: 'Design system', render: viewDesignSystem },
   'brand-pages': { title: 'Brand pages', render: viewBrandPages },
-  'first-use': { title: 'First-use experience', render: main => renderFirstExperienceView(main, { el, api, toast, canEdit: canAction('policy.edit') }) },
+  'first-use': { title: 'First-use experience', render: async main => {
+    const editor = await renderFirstExperienceView(main, { el, api, toast, canEdit: canAction('policy.edit') });
+    if (editor && main.isConnected) activeToolPolicyEditor = editor; else editor?.dispose?.();
+  } },
   flags: { title: 'Feature flags', render: viewFeatureFlags },
   limits: { title: 'Limits and quotas', render: viewLimits },
   fleet: { title: 'Connected apps', render: viewFleet },
@@ -9775,7 +9822,16 @@ function consoleNavigation(current) {
       if (first) { event.preventDefault(); first.click(); }
     }
   });
-  return el('nav', { id: 'rail-nav', 'aria-label': 'Console sections' }, picker, search, ...groups.map(({ node }) => node), empty);
+  const kbdHint = /Mac|iPhone|iPad/i.test(navigator?.platform ?? '') ? '\u2318K' : 'Ctrl+K';
+  const spotlightHint = el('button', {
+    type: 'button',
+    class: 'nav-spotlight-btn',
+    'aria-label': `Open command palette (${kbdHint})`,
+    title: `Jump to section, setting, or doc (${kbdHint})`,
+    onclick: () => openSpotlight(search.value.trim()),
+  }, kbdHint);
+  const searchRow = el('div', { class: 'nav-search-wrap' }, search, spotlightHint);
+  return el('nav', { id: 'rail-nav', 'aria-label': 'Console sections' }, picker, searchRow, ...groups.map(({ node }) => node), empty);
 }
 
 function consoleReducedMotion() {
@@ -9809,6 +9865,7 @@ function syncRailCurrent(rail, current) {
 
 function shell(current, content) {
   $app.classList.remove('public');
+  syncChromeToolsVisibility();
   const sessionKey = `${session?.user?.email ?? ''}:${session?.user?.role ?? ''}:${instanceName}:${session?.providerLogoutPath ?? ''}`;
   const existingRail = $app.querySelector(':scope > aside.rail');
   const existingMain = $app.querySelector(':scope > main');
@@ -9816,7 +9873,9 @@ function shell(current, content) {
     syncRailCurrent(existingRail, current);
     runConsoleTransition(() => existingMain.replaceWith(content));
     applyRailState();
-    document.querySelector('#rail-nav a[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    if (typeof matchMedia === 'function' && matchMedia('(max-width: 600px)').matches) {
+      document.querySelector('#rail-nav a[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    }
     return;
   }
   const logo = brandLogoEl('brand-logo--rail');
@@ -9837,9 +9896,9 @@ function shell(current, content) {
     content,
   );
   applyRailState(); // keep the toggle's aria + html attribute correct after each re-render
-  // On the narrow bottom-bar rail the current section can sit outside the scroll
-  // window, so a navigation leaves the active item invisible.
-  document.querySelector('#rail-nav a[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+  if (typeof matchMedia === 'function' && matchMedia('(max-width: 600px)').matches) {
+    document.querySelector('#rail-nav a[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }
 }
 
 // Minimal chrome for the anonymous public docs on the sandbox (publicMode): the
@@ -9849,13 +9908,18 @@ function shell(current, content) {
 // its own left-hand nav. Mirrors the public docs pattern on lolly.tools.
 function publicShell(current, content) {
   $app.classList.add('public');
-  const icon = (paths) => {
-    const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    for (const [k, v] of Object.entries({ class: 'nav-ico', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) s.setAttribute(k, v);
-    s.innerHTML = paths;
-    return s;
-  };
-  const themeBtn = el('button', { id: 'theme-toggle', class: 'pub-icon-btn', type: 'button', onclick: cycleTheme }, icon(''));
+  syncChromeToolsVisibility();
+  const kbdHint = /Mac|iPhone|iPad/i.test(navigator?.platform ?? '') ? '\u2318K' : 'Ctrl+K';
+  const searchBtn = el('button', {
+    class: 'pub-icon-btn',
+    type: 'button',
+    'aria-label': `Search documentation (${kbdHint})`,
+    title: `Search documentation (${kbdHint})`,
+    onclick: () => openSpotlight(),
+  }, svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'));
+  const textBtn = el('button', { class: 'pub-icon-btn', type: 'button', onclick: toggleLargeText }, 'Aa');
+  syncLargeTextButton(textBtn);
+  const themeBtn = el('button', { id: 'theme-toggle', class: 'pub-icon-btn', type: 'button', onclick: cycleTheme }, svgIcon(''));
   syncThemeButton(themeBtn);
   $app.replaceChildren(
     el('header', { class: 'pub-head' },
@@ -9868,13 +9932,16 @@ function publicShell(current, content) {
           el('a', { class: current === 'docs' ? 'pub-link is-current' : 'pub-link', href: '#/docs' }, 'Docs'),
           el('a', { class: 'pub-link', href: 'https://github.com/lolly-tools/lolly-work', target: '_blank', rel: 'noopener' }, 'GitHub ↗'),
           el('button', { class: 'primary pub-signin', type: 'button', onclick: signInGate }, 'Sign in'),
-          el('a', { class: 'pub-icon-btn', href: lollyHref('/'), 'aria-label': 'Home', title: 'Home' }, icon('<path d="M3 10.6 12 3l9 7.6"/><path d="M5.5 9.5V21h13V9.5"/>')),
+          searchBtn,
+          textBtn,
+          el('a', { class: 'pub-icon-btn', href: lollyHref('/'), 'aria-label': 'Home', title: 'Home' }, svgIcon('<path d="M3 10.6 12 3l9 7.6"/><path d="M5.5 9.5V21h13V9.5"/>')),
           themeBtn))),
     content,
   );
 }
 
 function gate(inner) {
+  syncChromeToolsVisibility();
   $app.replaceChildren(
     el('div', { class: 'gate' },
       el('div', { class: 'gate-card' },
@@ -10189,16 +10256,160 @@ function toggleRail() {
   announce(next ? 'Sidebar collapsed' : 'Sidebar expanded');
 }
 function railToggleBtn() {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('viewBox', '0 0 24 24');
-  s.setAttribute('fill', 'none');
-  s.setAttribute('stroke', 'currentColor');
-  s.setAttribute('stroke-width', '2');
-  s.setAttribute('stroke-linecap', 'round');
-  s.setAttribute('stroke-linejoin', 'round');
-  s.setAttribute('aria-hidden', 'true');
-  s.innerHTML = '<path d="M15 18l-6-6 6-6"/>';
-  return el('button', { id: 'rail-toggle', class: 'rail-toggle', type: 'button', 'aria-controls': 'rail-nav', onclick: toggleRail }, s);
+  return el('button', { id: 'rail-toggle', class: 'rail-toggle', type: 'button', 'aria-controls': 'rail-nav', onclick: toggleRail }, svgIcon('<path d="M15 18l-6-6 6-6"/>', '', '2'));
+}
+
+const LARGE_TEXT_KEY = 'lw-large-text';
+function isLargeText() {
+  if (document.documentElement.getAttribute('data-a11y-text') === 'large') return true;
+  try { return localStorage.getItem(LARGE_TEXT_KEY) === '1'; } catch { return false; }
+}
+function syncLargeTextButton(btn) {
+  if (!btn) return;
+  const on = isLargeText();
+  btn.setAttribute('aria-pressed', String(on));
+  const label = on ? 'Large text: On. Switch to standard text size.' : 'Large text: Off. Switch to large text.';
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('title', label);
+}
+function setLargeText(on) {
+  if (on) document.documentElement.setAttribute('data-a11y-text', 'large');
+  else document.documentElement.removeAttribute('data-a11y-text');
+  try { localStorage.setItem(LARGE_TEXT_KEY, on ? '1' : '0'); } catch { /* private mode */ }
+  for (const btn of document.querySelectorAll('#a11y-text-toggle, .pub-nav button')) {
+    if (btn.id === 'a11y-text-toggle' || btn.textContent === 'Aa') syncLargeTextButton(btn);
+  }
+  for (const table of document.querySelectorAll('.tbl-scroll')) table.dispatchEvent(new Event('console-panel-visible'));
+}
+function toggleLargeText() {
+  const next = !isLargeText();
+  setLargeText(next);
+  announce(next ? 'Large text on' : 'Large text off');
+}
+
+const SETTINGS_DESC_BY_ID = new Map(SETTINGS_SECTIONS.flatMap((s) => s.items));
+let spotlightController = null;
+
+function spotlightSections() {
+  if (publicMode) {
+    return [
+      { id: 'docs', title: 'Documentation', sub: 'Deployment, governance, and operator guides', href: '#/docs', current: currentRouteId() === 'docs', icon: () => navIcon('docs') },
+      { id: 'verify', title: 'Verify Content Credential', sub: 'Check a file’s C2PA signature in your browser', href: '#/verify', current: currentRouteId() === 'verify', icon: () => navIcon('approvals') },
+    ];
+  }
+  if (!session?.console) return [];
+  const cur = consoleRoute(location.hash).id;
+  const seen = new Set();
+  const out = [];
+  for (const group of NAV_GROUPS) {
+    for (const id of group.ids) {
+      if (seen.has(id) || !VIEWS[id] || VIEWS[id].hidden || !canView(id)) continue;
+      seen.add(id);
+      const isSetting = SETTINGS_ROUTES.includes(id);
+      out.push({
+        id,
+        title: VIEWS[id].title,
+        sub: SETTINGS_DESC_BY_ID.get(id) || (isSetting ? 'Settings' : group.title),
+        keywords: `${group.title} ${NAV_TERMS[id] ?? ''}`,
+        href: `#/${id}`,
+        current: id === cur,
+        badge: id === cur ? 'Current' : isSetting ? 'Settings' : group.title,
+        icon: () => navIcon(id),
+      });
+    }
+  }
+  return out;
+}
+
+function spotlightActions() {
+  const curTheme = activeTheme();
+  const nextTheme = THEMES[(THEMES.indexOf(curTheme) + 1) % THEMES.length];
+  const large = isLargeText();
+  const items = [
+    {
+      title: `Switch theme to ${THEME_META[nextTheme].label}`,
+      sub: `Current theme: ${THEME_META[curTheme].label}`,
+      keywords: 'theme light dark brand appearance colour mode',
+      badge: 'Theme',
+      keepFocus: true,
+      icon: () => svgIcon(THEME_META[nextTheme].icon, ''),
+      run: cycleTheme,
+    },
+    {
+      title: large ? 'Turn off Large text' : 'Turn on Large text',
+      sub: 'Scale console typography and icons by 1.2x',
+      keywords: 'accessibility large text font size zoom comfort a11y',
+      badge: large ? 'On' : 'Off',
+      keepFocus: true,
+      run: toggleLargeText,
+    },
+  ];
+  if (!publicMode && session?.console) {
+    const collapsed = railCollapsed();
+    items.push(
+      {
+        title: collapsed ? 'Expand sidebar' : 'Collapse sidebar',
+        sub: 'Toggle left navigation labels',
+        keywords: 'sidebar rail collapse expand layout',
+        keepFocus: true,
+        run: toggleRail,
+      },
+      {
+        title: 'Open Lolly app',
+        sub: 'Return to the creative workspace',
+        keywords: 'lolly app gallery studio home',
+        run: () => { location.href = lollyHref('/'); },
+      },
+    );
+  }
+  return items;
+}
+
+async function loadSpotlightDocs() {
+  if (!publicMode && !session?.console) return [];
+  if (!publicMode && !canView('docs')) return [];
+  const index = await api('/api/v1/docs');
+  const sections = Array.isArray(index?.sections) ? index.sections : [];
+  const out = [];
+  for (const sec of sections) {
+    for (const d of sec.docs ?? []) {
+      out.push({
+        kind: 'doc',
+        title: d.title,
+        sub: sec.title || 'Documentation',
+        keywords: `${d.slug} ${sec.title ?? ''} docs guide`,
+        href: `#/docs?doc=${encodeURIComponent(d.slug)}`,
+        badge: 'Doc',
+        featured: out.length < 4,
+      });
+    }
+  }
+  return out;
+}
+
+function ensureSpotlightMounted() {
+  if (spotlightController || typeof mountConsoleSpotlight !== 'function') return spotlightController;
+  spotlightController = mountConsoleSpotlight({
+    el,
+    getSections: spotlightSections,
+    getActions: spotlightActions,
+    loadDocs: loadSpotlightDocs,
+    onNavigate: (href) => { location.hash = href; },
+    reducedMotion: consoleReducedMotion,
+  });
+  return spotlightController;
+}
+
+function openSpotlight(initialQuery = '') {
+  if (!publicMode && !session?.console) return;
+  ensureSpotlightMounted()?.open(initialQuery);
+}
+
+function syncChromeToolsVisibility() {
+  const bar = document.getElementById('chrome-tools');
+  if (bar) bar.hidden = Boolean(publicMode);
+  const searchBtn = document.getElementById('spotlight-toggle');
+  if (searchBtn) searchBtn.hidden = !publicMode && !session?.console;
 }
 
 function storedTheme() {
@@ -10250,14 +10461,44 @@ function cycleTheme() {
 }
 function mountThemeToggle() {
   if (document.getElementById('theme-toggle')) return;
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  for (const [k, v] of Object.entries({ class: 'nav-ico', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) svg.setAttribute(k, v);
-  const btn = el('button', { id: 'theme-toggle', class: 'theme-toggle', type: 'button', onclick: cycleTheme }, svg);
-  document.body.insertBefore(btn, $app); // before #app: a global control should not be the last tab stop on the page
+  if (isLargeText()) document.documentElement.setAttribute('data-a11y-text', 'large');
+  const kbdHint = /Mac|iPhone|iPad/i.test(navigator?.platform ?? '') ? '\u2318K' : 'Ctrl+K';
+  const searchBtn = el('button', {
+    id: 'spotlight-toggle',
+    class: 'btn--glass chrome-tool-btn chrome-tool-search',
+    type: 'button',
+    hidden: '',
+    'aria-label': `Jump to section or docs (${kbdHint})`,
+    title: `Jump to section or docs (${kbdHint})`,
+    onclick: () => openSpotlight(),
+  },
+    svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),
+    el('span', { class: 'chrome-tool-label' }, 'Jump'),
+    el('kbd', { class: 'chrome-kbd' }, kbdHint),
+  );
+  const textBtn = el('button', {
+    id: 'a11y-text-toggle',
+    class: 'btn--glass chrome-tool-btn',
+    type: 'button',
+    onclick: toggleLargeText,
+  }, 'Aa');
+  syncLargeTextButton(textBtn);
+  const btn = el('button', {
+    id: 'theme-toggle',
+    class: 'btn--glass theme-toggle',
+    type: 'button',
+    onclick: cycleTheme,
+  }, svgIcon(''));
+  const bar = el('div', { id: 'chrome-tools', class: 'chrome-tools', role: 'toolbar', 'aria-label': 'Console display and search controls' }, searchBtn, textBtn, btn);
+  document.body.insertBefore(bar, $app); // before #app: global controls should not be the last tab stop on the page
   syncThemeButton(btn);
+  syncChromeToolsVisibility();
   applyThemeChrome();
   // Keep the icon honest if the OS flips while the console is unpinned.
   try { matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (!storedTheme()) syncThemeButton(btn); }); } catch { /* older browsers */ }
+  window.addEventListener('storage', (event) => {
+    if (event.key === LARGE_TEXT_KEY) setLargeText(event.newValue === '1');
+  });
 }
 
 async function boot() {
@@ -10287,6 +10528,8 @@ async function boot() {
   }
   updateFavicon();
   mountThemeToggle();
+  ensureSpotlightMounted();
+  if (typeof installSpatialFocusNav === 'function') installSpatialFocusNav(window);
   applyRailState();
   window.addEventListener('resize', () => {
     for (const table of document.querySelectorAll('.tbl-scroll')) table.dispatchEvent(new Event('console-panel-visible'));
@@ -10298,6 +10541,7 @@ async function boot() {
   if (!sessResult.ok) {
     if (authConfig?.publicDocs && PUBLIC_VIEWS.has(currentRouteId())) {
       publicMode = true;
+      document.getElementById('chrome-tools')?.remove();
       document.getElementById('theme-toggle')?.remove();
       window.addEventListener('hashchange', route);
       await route();
