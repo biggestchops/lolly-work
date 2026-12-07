@@ -8,15 +8,15 @@
       {
         "vendor": "lolly",
         "name": "build-sbom",
-        "version": "1.2.4"
+        "version": "1.2.5"
       }
     ],
     "component": {
       "type": "application",
-      "bom-ref": "pkg:npm/lolly-work@1.2.4",
+      "bom-ref": "pkg:npm/lolly-work@1.2.5",
       "name": "lolly-work",
-      "version": "1.2.4",
-      "purl": "pkg:npm/lolly-work@1.2.4",
+      "version": "1.2.5",
+      "purl": "pkg:npm/lolly-work@1.2.5",
       "licenses": [
         {
           "license": {
