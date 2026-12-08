@@ -173,6 +173,7 @@ import {
 import { buildFragment, callerSeesProvider, createFederation, credentialContext, mapProviderAsset, passesExposure } from '../catalog/federation.ts';
 import { createServedIndex, licenceGate } from '../catalog/served-index.ts';
 import { createCatalogDelivery, retainedToolBytes, type CatalogSnapshotKind } from '../catalog/delivery.ts';
+import { checkAcceptReason } from '../catalog/accept-cli.ts';
 import { createExtCache, extCacheKey } from '../catalog/ext-cache.ts';
 import { contentRangeValue, parseByteRange, RangeNotSatisfiableError, satisfyByteRange } from '../catalog/byte-range.ts';
 import { browseAssets, normalisedQuery, parseBrowseQuery } from '../catalog/asset-browse.ts';
@@ -525,7 +526,9 @@ export function buildApp(deps: AppDeps): App {
     ...(productionMode(deploymentConfig) ? { inspectSource: async (source: string) => {
       const report = await inspectPack(deploymentConfig.instance.pack, { source,
         workerConfigured: !!deploymentConfig.render.worker.url && !!secrets.renderWorker,
-        requireServerRendering: deploymentConfig.deployment.requireServerRendering });
+        requireServerRendering: deploymentConfig.deployment.requireServerRendering,
+        catalogPublicKey: deploymentConfig.instance.catalogPublicKey,
+        catalogSigningKey: secrets.catalogSigningKey });
       return report.compatible ? [] : ['The replacement pack is incompatible with this deployment. Run inspect:pack for tool diagnostics.'];
     } } : {}),
   });
@@ -1141,13 +1144,19 @@ export function buildApp(deps: AppDeps): App {
     source: { pack: deploymentConfig.instance.pack, generation: deploymentConfig.instance.catalogPublicationGeneration,
       publicKey: deploymentConfig.instance.catalogPublicKey } });
   // Readiness names this check; a failed preparation is logged once, because
-  // it does not recover without a restart and /readyz carries no detail.
+  // it stays failed until a restart or an explicit owner catalog accept.
   let catalogCheck: 'preparing' | 'ok' | 'failed' = 'preparing';
-  const catalogPreparation = catalogDelivery.prepare();
-  void catalogPreparation.then(() => { catalogCheck = 'ok'; }, (err: Error) => {
-    catalogCheck = 'failed';
-    console.error('catalog preparation failed; /readyz stays 503 until a restart:', err.message);
-  });
+  let catalogPreparation!: Promise<void>;
+  const refreshCatalogPreparation = (): Promise<void> => {
+    catalogCheck = 'preparing';
+    catalogPreparation = catalogDelivery.prepare();
+    void catalogPreparation.then(() => { catalogCheck = 'ok'; }, (err: Error & { code?: string }) => {
+      catalogCheck = 'failed';
+      console.error('catalog preparation failed; /readyz stays 503 until a restart or catalog accept:', err.code ? `${err.code}: ${err.message}` : err.message);
+    });
+    return catalogPreparation;
+  };
+  refreshCatalogPreparation();
   const extCache = createExtCache(serving.extCache);
   /** Whether a conditional request already holds `etag` (a list, `*`, or weak forms). */
   const etagMatches = (req: IncomingMessage, etag: string): boolean => {
@@ -11268,6 +11277,53 @@ export function buildApp(deps: AppDeps): App {
     }
   });
 
+  router.add('POST', '/api/v1/catalog/publication/accept', async (req, res) => {
+    const actor = await requireAction(req, res, 'instance.config');
+    if (!actor) return;
+    const rawBody = await readJson(req);
+    if (rawBody !== null && (typeof rawBody !== 'object' || Array.isArray(rawBody))) {
+      return sendError(res, 400, 'INVALID_INPUT', 'expected an object body');
+    }
+    const body = (rawBody ?? {}) as Record<string, unknown>;
+    if (body.reset !== undefined && typeof body.reset !== 'boolean') {
+      return sendError(res, 400, 'INVALID_INPUT', 'reset must be a boolean');
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      return sendError(res, 400, 'INVALID_INPUT', 'dryRun must be a boolean');
+    }
+    let reason: string | undefined;
+    if (body.reason !== undefined) {
+      if (typeof body.reason !== 'string') return sendError(res, 400, 'INVALID_INPUT', 'reason must be a string');
+      try { reason = checkAcceptReason(body.reason); }
+      catch (err) { return sendError(res, 400, 'INVALID_INPUT', (err as Error).message); }
+    }
+    const reset = body.reset === true;
+    const dryRun = body.dryRun === true;
+    const result = await catalogDelivery.accept({ reset, dryRun });
+    let auditSeq: number | undefined;
+    if (!dryRun) {
+      await refreshCatalogPreparation();
+      const event = await audit(`user:${actor.id}`, 'catalog.publication.accept', `catalog:generation:${result.publication.generation}`, {
+        reset,
+        seq: result.seq,
+        generation: result.publication.generation,
+        digest: result.publication.digest,
+        previous: result.previous,
+        ...(reason ? { reason } : {}),
+      });
+      auditSeq = event.seq;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      dryRun,
+      reset,
+      seq: result.seq,
+      publication: result.publication,
+      previous: result.previous,
+      ...(auditSeq !== undefined ? { auditSeq } : {}),
+    }, { 'cache-control': 'private, no-store' });
+  });
+
   // ── catalog search (plans/17 §9): composed index + live provider fan-out ──
   router.add('GET', '/api/v1/catalog/sources', async (req, res) => {
     const user = await requireAction(req, res, 'catalog.read'); if (!user) return;
@@ -14363,8 +14419,23 @@ export function buildApp(deps: AppDeps): App {
         if (!res.headersSent) { res.setHeader('retry-after', '2'); sendError(res, 503, err.code, err.message); }
         return;
       }
-      const status = (err as { status?: number }).status ?? 500;
-      if (!res.headersSent) sendError(res, status, err instanceof BrandError || err instanceof ToolLoadRefusal ? err.code : status === 500 ? 'INTERNAL' : 'BAD_REQUEST', withoutServerPaths((err as Error).message));
+      const rawStatus = (err as { status?: unknown }).status;
+      const status = typeof rawStatus === 'number' ? rawStatus : 500;
+      const rawCode = (err as { code?: unknown }).code;
+      const rawDetail = (err as { detail?: unknown }).detail;
+      const structuredCode = err instanceof BrandError || err instanceof ToolLoadRefusal
+        ? err.code
+        : typeof rawStatus === 'number'
+          && typeof rawCode === 'string'
+          && /^[A-Z][A-Z0-9_]+$/.test(rawCode)
+          && !rawCode.startsWith('ERR_')
+          && !('syscall' in (err as object))
+          ? rawCode
+          : status === 500 ? 'INTERNAL' : 'BAD_REQUEST';
+      const detail = rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail)
+        ? rawDetail as Record<string, unknown>
+        : undefined;
+      if (!res.headersSent) sendError(res, status, structuredCode, withoutServerPaths((err as Error).message), detail);
     }
   };
   // One server span per request when OTLP traces are on; otherwise the handler directly.
