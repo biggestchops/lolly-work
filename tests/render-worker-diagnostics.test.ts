@@ -271,7 +271,8 @@ test('PAGE_NOT_READY, EXPORT_NOT_STARTED, and EXPORT_FAILED are classified disti
       }),
     }),
   }));
-  let res = await fetch(`${workerBase}/render`, { method: 'POST', headers: sign(renderBody()), body: renderBody() });
+  const gateBody = renderBody();
+  let res = await fetch(`${workerBase}/render`, { method: 'POST', headers: sign(gateBody), body: gateBody });
   assert.equal(res.status, 502);
   let json = await res.json() as { error: { failureClass?: string; message: string } };
   assert.equal(json.error.failureClass, 'PAGE_NOT_READY');

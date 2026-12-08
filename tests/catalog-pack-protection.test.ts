@@ -271,6 +271,48 @@ test('catalogPublication verifies pristine signed packs and reports PACK_MODIFIE
 
   // Restored pack matches the exact original publication digest again.
   assert.deepEqual(await catalogPublication({ pack: f.pack, publicKey: f.publisherPublicJwk, signing: null }), pristine);
+
+  // 6. Materialized release layout: format.url rewritten to `<stem>.<16hex>.<ext>` while the
+  // legacy unaddressed `<stem>.<ext>` file with matching bytes remains beside it on disk.
+  const logoHex = sha256Hex(f.logoBytes);
+  const addressedLogoRel = `catalog/assets/logo.${logoHex.slice(0, 16)}.svg`;
+  await put(f.pack, addressedLogoRel, f.logoBytes);
+  const materializedAssets = Buffer.from(JSON.stringify({
+    version: 1,
+    brandTokens: null,
+    assets: [
+      {
+        id: 'starter/logo',
+        type: 'vector',
+        formats: [{ format: 'svg', url: `/${addressedLogoRel}`, checksum: sriSha256(f.logoBytes) }],
+      },
+    ],
+  }));
+  await put(f.pack, 'catalog/assets/index.json', materializedAssets);
+  await put(f.pack, `catalog/assets/index.${sha256Hex(materializedAssets).slice(0, 16)}.json`, materializedAssets);
+  await rm(join(f.pack, `catalog/assets/index.${sha256Hex(f.assetIndexBytes).slice(0, 16)}.json`), { force: true });
+  const matSigner = createCatalogSigning(f.instanceSigningMaterial);
+  const matPubKey = await matSigner.publicKey();
+  const matEnvelope = await matSigner.envelopeFor(
+    f.pack,
+    { bytes: f.toolIndexBytes, json: true, visible: () => true },
+    { seq: 7, catalogScope: 'a'.repeat(64), assetIndexHash: sha256Hex(materializedAssets), slimHash: sha256Hex(f.slimIndexBytes) },
+  );
+  await put(f.pack, 'catalog/tools/index.sig.json', matEnvelope);
+
+  const materializedPub = await catalogPublication({ pack: f.pack, publicKey: matPubKey as Record<string, unknown>, signing: null });
+  assert.equal(materializedPub.generation, 7);
+
+  // Tampering with the legacy unaddressed sibling still fails against the signed SRI checksum.
+  await put(f.pack, 'catalog/assets/logo.svg', '<svg>corrupted-legacy-sibling</svg>');
+  await assert.rejects(
+    catalogPublication({ pack: f.pack, publicKey: matPubKey as Record<string, unknown>, signing: null }),
+    (err: unknown) => err instanceof CatalogPublicationError
+      && err.code === 'PACK_MODIFIED_AFTER_SIGNING'
+      && /catalog\/assets\/logo\.svg/.test(err.message),
+  );
+  await put(f.pack, 'catalog/assets/logo.svg', f.logoBytes);
+  assert.deepEqual(await catalogPublication({ pack: f.pack, publicKey: matPubKey as Record<string, unknown>, signing: null }), materializedPub);
 });
 
 test('assessSetup and HTTP routes surface PACK_MODIFIED_AFTER_SIGNING instead of BAD_REQUEST or RENDER_FAILED', async t => {

@@ -6,7 +6,7 @@ import { createBrandSources } from '../brand/sources.ts';
 import { loadEngine } from '../render/contract.ts';
 import { IN_PROCESS_HOST_APIS, isSvgTemplate, renderCapabilities, toolServerFormats } from '../render/capabilities.ts';
 import { buildPathMap, type AssetIndexEntry } from '../catalog/lifecycle.ts';
-import { catalogPublication, CatalogPublicationError } from '../catalog/publication.ts';
+import { CatalogPublicationError, scanAndVerifyMountedPack } from '../catalog/verify-signed-pack.ts';
 import { createCatalogSigning } from '../catalog/signing.ts';
 
 export interface PackToolCheck {
@@ -101,7 +101,7 @@ export async function inspectPack(pack: string, options: {
         catch { /* Key diagnostics belong to the catalog signing routes. */ }
       }
       try {
-        await catalogPublication({ pack, publicKey: options.catalogPublicKey, signing });
+        await scanAndVerifyMountedPack({ pack, publicKey: options.catalogPublicKey, signing });
       } catch (error) {
         report.diagnostics.push(error instanceof CatalogPublicationError
           ? `${error.code}: ${error.message}`

@@ -21,7 +21,7 @@ import type { ProjectUserStateRecord, ShareGroupRecord } from './types.ts';
  * Postgres driver lands beside this (migrations/0001_init.sql is the schema).
  */
 import { canonicalJson, randomId, sha256Hex } from '../lib/crypto.ts';
-import { publicationRejectedError } from '../catalog/publication.ts';
+import { publicationRejectedError } from '../catalog/verify-signed-pack.ts';
 import { nextEvent, type AuditAnchor, type AuditEvent, type AuditEventBody } from '../audit/chain.ts';
 import { clientBucket, type ClientInfo } from '../fleet/client-header.ts';
 import { approvalRevision, eligibleForCurrentStep, type Approval, type Chain } from '../approvals/engine.ts';

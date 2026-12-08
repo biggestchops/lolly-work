@@ -13,7 +13,7 @@ import { projectFileAssetId, PROJECT_FILE_OVERHEAD_BYTES, type ProjectFileRecord
  * chain never forks under concurrent writers.
  */
 import { canonicalJson, randomId, sha256Hex } from '../lib/crypto.ts';
-import { publicationRejectedError } from '../catalog/publication.ts';
+import { publicationRejectedError } from '../catalog/verify-signed-pack.ts';
 import { nextEvent, type AuditAnchor, type AuditEvent, type AuditEventBody } from '../audit/chain.ts';
 import { clientBucket, type ClientInfo } from '../fleet/client-header.ts';
 import { eligibleForCurrentStep, type Approval, type Chain } from '../approvals/engine.ts';
