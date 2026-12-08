@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import { headingWithTip, labelWithTip } from './help-tip.js';
+
 /**
  * Admin console view for First-use experience (`#/first-use`):
  *   - starting or locked app theme (`light` / `dark` / `brand`, or let each person decide)
@@ -134,9 +136,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
 
   const fieldWrap = (label, control, hint = '') =>
     el('label', { class: 'field field-stack' },
-      el('span', { class: 'field-title' }, label),
-      control,
-      hint ? el('span', { class: 'field-hint' }, hint) : null);
+      hint ? labelWithTip(doc, label, hint) : el('span', { class: 'field-title' }, label),
+      control);
 
   // 1. Theme & starting view card
   const themeCardHost = el('section', { class: 'card stack' });
@@ -183,8 +184,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
     );
 
     themeCardHost.replaceChildren(...[
-      el('h2', { class: 'flush' }, 'Theme and starting view'),
-      el('p', { class: 'sub flush' }, 'Choose whether new visitors start on a specific app theme and browse shelf, or lock them across the workspace.'),
+      headingWithTip(doc, 'h2', 'Theme and starting view',
+        'Choose whether new visitors start on a specific app theme and browse shelf, or lock them across the workspace.'),
       el('div', { class: 'formrow' },
         fieldWrap('Theme behaviour', modeSel),
         state.theme.mode !== 'user' ? fieldWrap('Theme', valSel) : null,
@@ -272,8 +273,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
 
     updatePreview();
     welcomeCardHost.replaceChildren(...[
-      el('h2', { class: 'flush' }, 'Welcome notice'),
-      el('p', { class: 'sub flush' }, 'Control the greeting shown at the top of the gallery on a person’s first visit before they dismiss it.'),
+      headingWithTip(doc, 'h2', 'Welcome notice',
+        'Control the greeting shown at the top of the gallery on a person’s first visit before they dismiss it.'),
       fieldWrap('First-visit welcome', modeSel),
       customFields,
     ].filter(Boolean));
@@ -321,8 +322,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
     })() : null;
 
     firstPieceCardHost.replaceChildren(...[
-      el('h2', { class: 'flush' }, 'First-minute starter tile'),
-      el('p', { class: 'sub flush' }, 'Control the starter piece shown on a first visit before any work is saved.'),
+      headingWithTip(doc, 'h2', 'First-minute starter tile',
+        'Control the starter piece shown on a first visit before any work is saved.'),
       fieldWrap('First-minute starter tile', modeSel),
       customFields,
     ].filter(Boolean));
@@ -442,8 +443,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
     }
 
     toolsCardHost.replaceChildren(...[
-      el('h2', { class: 'flush' }, 'Featured tools before first favourite'),
-      el('p', { class: 'sub flush' }, 'Choose which tools appear in the featured Cover Flow / hero row before a person stars any favourites of their own.'),
+      headingWithTip(doc, 'h2', 'Featured tools before first favourite',
+        'Choose which tools appear in the featured Cover Flow / hero row before a person stars any favourites of their own.'),
       fieldWrap('Featured tools', modeSel),
       detail,
     ].filter(Boolean));
@@ -512,8 +513,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
     }
 
     utilsCardHost.replaceChildren(...[
-      el('h2', { class: 'flush' }, 'Featured utilities before first favourite'),
-      el('p', { class: 'sub flush' }, 'Choose which built-in utility views and utility tools lead the Utilities shelf for new visitors.'),
+      headingWithTip(doc, 'h2', 'Featured utilities before first favourite',
+        'Choose which built-in utility views and utility tools lead the Utilities shelf for new visitors.'),
       fieldWrap('Featured utilities', modeSel),
       detail,
     ].filter(Boolean));
@@ -582,8 +583,8 @@ export async function renderFirstExperienceView(main, { el, api, toast, canEdit 
   drawAll();
 
   main.replaceChildren(
-    el('h1', {}, 'First-use experience'),
-    el('p', { class: 'sub' }, 'Customise what people meet on their first visit before they star favourites or set personal preferences.'),
+    headingWithTip(doc, 'h1', 'First-use experience',
+      'Customise what people meet on their first visit before they star favourites or set personal preferences.'),
     errEl,
     discardPromptHost,
     themeCardHost,
