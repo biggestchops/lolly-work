@@ -1,5 +1,5 @@
 {
-  "generatedFrom": "7c11f03ad8ae94fd9b296465d819b45132828a93",
+  "generatedFrom": "51964e0efb8b07fd4fd312113f7021e7c801d43b",
   "note": "Pin manifest - a consumer verifies vendored content against contentHash. tarballSha256 is informational (gzip is not reproducible).",
   "core": {
     "version": "1.9.0",
