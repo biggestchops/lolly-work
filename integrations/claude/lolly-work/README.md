@@ -11,7 +11,7 @@ works.
 ## Install
 
 ```
-/plugin marketplace add lolly-tools/lolly
+/plugin marketplace add lolly-tools/claude-plugins
 /plugin install lolly-work@lolly
 ```
 
